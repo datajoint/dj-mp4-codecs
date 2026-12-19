@@ -105,6 +105,24 @@ def test_ftyp_first_and_moov_before_mdat() -> None:
     assert b"avc1" in brands
 
 
+def test_edit_list_starts_at_zero() -> None:
+    (moov,) = _tree(encode_mp4(Video(RGB, fps=30)))[b"moov"]
+    (trak,) = moov[b"trak"]
+    for edts in trak.get(b"edts", []):
+        for elst in edts.get(b"elst", []):
+            version = elst[0]
+            count, entries = struct.unpack(">I", elst[4:8])[0], elst[8:]
+            size = 20 if version == 1 else 12
+            for i in range(count):
+                entry = entries[i * size : (i + 1) * size]
+                media_time = (
+                    struct.unpack(">q", entry[8:16])[0]
+                    if version == 1
+                    else struct.unpack(">i", entry[4:8])[0]
+                )
+                assert media_time == 0
+
+
 def test_one_video_track_no_audio() -> None:
     (moov,) = _tree(encode_mp4(Video(RGB, fps=30)))[b"moov"]
     (trak,) = moov[b"trak"]
@@ -204,7 +222,10 @@ def test_read_range(start: int, stop: int) -> None:
 
 def test_read_past_end() -> None:
     mp4 = encode_mp4(Video(NUMBERED[:4], fps=25))
-    with pytest.raises(dj.DataJointError, match="has 2 of frames 2 to 5"):
+    with pytest.raises(
+        dj.DataJointError,
+        match=r"decoded 2 frames, expected 4 \(frames 2\.\.5\); .* may be truncated",
+    ):
         read_frames(mp4, 2, 6, fps=25, gray=True)
 
 
@@ -235,6 +256,8 @@ def test_read_past_end() -> None:
         Video(np.zeros((2, 4, 4), np.uint8), fps=True),
         Video(np.zeros((2, 4, 4), np.uint8), fps=0.0001),
         Video(np.zeros((2, 4, 4), np.uint8), fps=30, crf=52),
+        Video(np.zeros((2, 4, 4), np.uint8), fps=30, crf=0),
+        Video(np.zeros((2, 4, 4), np.uint8), fps=Fraction(1, 1002)),
         Video(np.zeros((2, 4, 4), np.uint8), fps=30, gop=0),
         Video(np.zeros((2, 4, 4), np.uint8), fps=30, gop=2.5),  # type: ignore[arg-type]
     ],
@@ -260,6 +283,8 @@ def test_read_past_end() -> None:
         "fps bool",
         "fps too low",
         "crf",
+        "crf 0 (lossless)",
+        "fps below 1/1001",
         "gop 0",
         "gop float",
     ],
@@ -269,6 +294,17 @@ def test_refuses(value: object) -> None:
         Mp4Codec().validate(value)
     with pytest.raises(dj.DataJointError, match="<mp4>"):
         encode_mp4(value)  # type: ignore[arg-type]
+
+
+def test_encoder_errors_are_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dj_mp4_codecs import codecs  # noqa: PLC0415
+
+    def fail(*_: object) -> bytes:
+        raise av.error.ArgumentError(22, "refused by libx264")
+
+    monkeypatch.setattr(codecs, "_encode", fail)
+    with pytest.raises(dj.DataJointError, match="<mp4> encoding failed"):
+        encode_mp4(Video(RGB, fps=30))
 
 
 def test_refusal_messages() -> None:

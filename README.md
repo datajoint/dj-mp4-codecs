@@ -100,12 +100,12 @@ Store videos as MP4 files with schema-addressed paths.
 Video(frames, fps, crf=18, gop=30)
 ```
 
-| field    | meaning                                                                                 |
-| -------- | --------------------------------------------------------------------------------------- |
-| `frames` | `uint8` array, (frames, height, width) for grayscale or (frames, height, width, 3) RGB  |
-| `fps`    | frames per second: an `int`, `float`, or `fractions.Fraction`, above 0 and at most 1000 |
-| `crf`    | x264 constant rate factor, 0 to 51; lower is better quality and larger files            |
-| `gop`    | frames from one keyframe to the next, 1 to 600                                          |
+| field    | meaning                                                                                |
+| -------- | -------------------------------------------------------------------------------------- |
+| `frames` | `uint8` array, (frames, height, width) for grayscale or (frames, height, width, 3) RGB |
+| `fps`    | frames per second: an `int`, `float`, or `fractions.Fraction`, 1/1001 to 1000          |
+| `crf`    | x264 constant rate factor, 1 to 51; lower is better quality and larger files           |
+| `gop`    | frames from one keyframe to the next, 1 to 600                                         |
 
 A float `fps` is read as the nearest fraction with a denominator of at most
 1001, so `29.97` is stored as 2997/100; give NTSC rates as
@@ -117,9 +117,9 @@ A float `fps` is read as the nearest fraction with a denominator of at most
 - frames that are not `uint8`, not of shape (frames, height, width) or (frames,
   height, width, 3), or that hold no frames
 - an odd height or width (see below)
-- a missing, non-numeric, non-finite, zero, negative, or too high `fps`, or one
-  that no fraction with a denominator of at most 1001 matches to within one part
-  in a million
+- a missing, non-numeric, non-finite, zero, negative, too low (below 1/1001), or
+  too high `fps`, or one that no fraction with a denominator of at most 1001
+  matches to within one part in a million
 - `crf` or `gop` out of range
 
 **Even height and width.** H.264 with 4:2:0 chroma stores one color sample for
@@ -174,7 +174,8 @@ in `tests/test_format.py` do exactly that.
    `ftyp`) with major brand `isom` and compatible brands including `avc1`.
 2. **Fast start.** There is exactly one `moov` box and one `mdat` box at the top
    level, and `moov` comes before `mdat`, so a player can start before the media
-   data has arrived. The codec writes `ftyp`, `moov`, `free`, `mdat`.
+   data has arrived. The codec writes `ftyp`, `moov`, `free`, `mdat`. The track
+   may carry an `edts`/`elst` edit list; its one entry starts at media time 0.
 3. **One video track, no audio.** `moov` holds exactly one `trak`; its `hdlr`
    handler type is `vide`. There is no `soun` track, nor any other track.
 4. **H.264 High profile.** The track's `stsd` holds exactly one sample entry,

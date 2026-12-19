@@ -23,12 +23,15 @@ if TYPE_CHECKING:
 MAX_FPS = 1000
 """The highest frame rate the codec writes, in frames per second."""
 
+MIN_FPS = Fraction(1, 1001)
+"""The lowest frame rate the codec writes: one frame every 1001 seconds."""
+
 DEFAULT_GOP = 30
 """Frames from one keyframe to the next, unless ``Video.gop`` says otherwise."""
 
 MAX_GOP = 600
 DEFAULT_CRF = 18
-"""x264 constant rate factor: 0 is the best quality, 51 the worst; 18 looks lossless to most viewers."""
+"""x264 constant rate factor: 1 is the best quality, 51 the worst (0, lossless, needs a profile other than High); 18 looks lossless to most viewers."""
 
 # Every file carries these; the decoder and the tests rely on them.
 CODEC = "h264"
@@ -71,11 +74,12 @@ class Video:
         ``uint8`` array of shape (frames, height, width) for grayscale video, or
         (frames, height, width, 3) for RGB. Height and width must be even.
     fps : int, float, or fractions.Fraction
-        Frames per second, above 0 and at most 1000. Use ``Fraction(30000, 1001)``
-        for NTSC rates; a float is read as the nearest fraction with a
+        Frames per second, from 1/1001 to 1000. Any rate in that range is
+        accepted, however slow; check the units if it is below 1. Use
+        ``Fraction(30000, 1001)`` for NTSC rates; a float is read as the nearest fraction with a
         denominator of at most 1001.
     crf : int
-        x264 constant rate factor, 0 to 51; lower is better quality and larger files.
+        x264 constant rate factor, 1 to 51; lower is better quality and larger files.
     gop : int
         Frames from one keyframe to the next, 1 to 600. A read of frame ``i``
         decodes at most ``gop`` frames, from the keyframe at or before ``i``.
@@ -94,8 +98,8 @@ def _frame_rate(fps: Any) -> Fraction:
     if isinstance(fps, bool) or not isinstance(fps, (int, float, Fraction)):
         msg = f"<mp4> needs fps as a number of frames per second, got {fps!r}"
         raise DataJointError(msg)
-    if not math.isfinite(fps) or not 0 < fps <= MAX_FPS:
-        msg = f"<mp4> needs fps above 0 and at most {MAX_FPS}, got {fps!r}"
+    if not math.isfinite(fps) or not MIN_FPS <= fps <= MAX_FPS:
+        msg = f"<mp4> needs fps from {MIN_FPS} to {MAX_FPS}, got {fps!r}"
         raise DataJointError(msg)
     exact = Fraction(fps)
     rate = exact.limit_denominator(1001)
@@ -160,7 +164,7 @@ def _check_video(value: Any) -> Fraction:
             "before inserting"
         )
         raise DataJointError(msg)
-    _int_in("crf", value.crf, 0, 51)
+    _int_in("crf", value.crf, 1, 51)
     _int_in("gop", value.gop, 1, MAX_GOP)
     return _frame_rate(value.fps)
 
@@ -182,6 +186,15 @@ def encode_mp4(video: Video) -> bytes:
     rate = _check_video(video)
     av = _av()
     frames = video.frames
+    try:
+        return _encode(av, frames, rate, video)
+    except av.error.FFmpegError as error:
+        msg = f"<mp4> encoding failed: {error}"
+        raise DataJointError(msg) from error
+
+
+def _encode(av: ModuleType, frames: Any, rate: Fraction, video: Video) -> bytes:
+    """Write ``frames`` as an MP4 file and return its bytes."""
     gray = frames.ndim == 3
     height, width = frames.shape[1:3]
     with tempfile.TemporaryDirectory() as tmp:
@@ -267,7 +280,10 @@ def read_frames(
                 break
             images.append(frame.to_ndarray(format="gray" if gray else "rgb24"))
     if len(images) != stop - start:
-        msg = f"<mp4> file has {len(images)} of frames {start} to {stop - 1}"
+        msg = (
+            f"<mp4> decoded {len(images)} frames, expected {stop - start} "
+            f"(frames {start}..{stop - 1}); the stored file may be truncated"
+        )
         raise DataJointError(msg)
     return np.stack(images)
 
@@ -451,8 +467,8 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
         ------
         DataJointError
             If value is not a Video of uint8 frames of shape (frames, height,
-            width[, 3]) with even height and width, a frame rate above 0 and at
-            most 1000, and a valid crf and gop.
+            width[, 3]) with even height and width, a frame rate from 1/1001 to
+            1000, and a valid crf and gop.
         """
         _check_video(value)
 
