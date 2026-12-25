@@ -279,6 +279,12 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
         if isinstance(frame_axis, bool) or frame_axis not in (0, -1):
             msg = f"<mp4> needs frame_axis 0 or -1, got {frame_axis!r}"
             raise DataJointError(msg)
+        if frames.dtype != np.uint8:
+            msg = (
+                f"<mp4> compares uint8 frames, got {frames.dtype} of shape "
+                f"{frames.shape}"
+            )
+            raise DataJointError(msg)
         if frame_axis == -1 and frames.ndim:
             frames = np.moveaxis(frames, -1, 0)
         if frames.ndim == 4 and frames.shape[3] == 1:

@@ -85,7 +85,12 @@ def quality(original: Any, decoded: Any) -> Quality:
     if a.shape != b.shape:
         msg = f"<mp4> cannot compare frames of shape {a.shape} with {b.shape}"
         raise DataJointError(msg)
-    if a.dtype != np.uint8 or b.dtype != np.uint8 or a.ndim not in (3, 4) or not a.size:
+    if (
+        a.dtype != np.uint8
+        or b.dtype != np.uint8
+        or not (a.ndim == 3 or (a.ndim == 4 and a.shape[3] == 3))
+        or not a.size
+    ):
         msg = (
             "<mp4> compares uint8 frames of shape (frames, height, width[, 3]), "
             f"got {a.dtype} and {b.dtype} of shape {a.shape}"

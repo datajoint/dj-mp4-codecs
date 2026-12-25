@@ -279,8 +279,9 @@ def _check_video(value: Video) -> tuple[Fraction, npt.NDArray[np.uint8]]:
     hint = ""
     if axis == 0 and _shape_ok_frames_last(frames):
         hint = (
-            "; if the frames are on the last axis, as in (height, width, frames) "
-            "or (height, width, 3, frames), pass Video(..., frame_axis=-1)"
+            "; if the frames are on the last axis, as in (height, width, frames), "
+            "(height, width, 1, frames), or (height, width, 3, frames), pass "
+            "Video(..., frame_axis=-1)"
         )
     if frames.dtype != np.uint8:
         msg = (

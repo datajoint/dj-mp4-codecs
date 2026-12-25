@@ -169,6 +169,11 @@ def test_frames_on_the_last_axis(store: MemoryBackend, gray: bool) -> None:
             0,
             r"\(frames, height, width, 3\), got shape.*frame_axis=-1",
         ),
+        (
+            np.zeros((48, 64, 1, 5), np.uint8),
+            0,
+            r"\(height, width, 1, frames\),.*frame_axis=-1",
+        ),
         (np.zeros((49, 64, 3, 5), np.uint8), 0, r"got shape \(49, 64, 3, 5\)$"),
         (
             np.zeros((5, 48, 64, 3), np.uint8),
@@ -182,6 +187,7 @@ def test_frames_on_the_last_axis(store: MemoryBackend, gray: bool) -> None:
     ids=[
         "frames last gray",
         "frames last rgb",
+        "frames last one channel",
         "no hint",
         "frames first",
         "odd",

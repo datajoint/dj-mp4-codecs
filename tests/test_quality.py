@@ -108,8 +108,9 @@ def test_quality_of_known_errors() -> None:
         (np.zeros((2, 4, 4), np.uint8), np.zeros((2, 4, 4), np.int16), "uint8"),
         (np.zeros((4, 4), np.uint8), np.zeros((4, 4), np.uint8), "uint8 frames"),
         (np.zeros((0, 4, 4), np.uint8), np.zeros((0, 4, 4), np.uint8), "uint8 frames"),
+        (np.zeros((2, 4, 4, 5), np.uint8), np.zeros((2, 4, 4, 5), np.uint8), "3\\]"),
     ],
-    ids=["shapes", "dtype", "one image", "empty"],
+    ids=["shapes", "dtype", "one image", "empty", "5 channels"],
 )
 def test_quality_refuses(a: np.ndarray, b: np.ndarray, message: str) -> None:
     with pytest.raises(dj.DataJointError, match=message):
@@ -137,3 +138,5 @@ def test_ref_compare(layout: str) -> None:
         ref.compare(frames[:5])
     with pytest.raises(dj.DataJointError, match="frame_axis"):
         ref.compare(frames, frame_axis=1)
+    with pytest.raises(dj.DataJointError, match=r"int16 of shape \(12, 32, 48, 1\)"):
+        ref.compare(frames[..., None].astype(np.int16))
