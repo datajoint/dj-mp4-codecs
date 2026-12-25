@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import tempfile
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 from datajoint import DataJointError
@@ -65,6 +66,11 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
     ``ref.size`` and ``ref.nbytes`` are, as for :class:`NpyRef` and NumPy
     arrays, the number of decoded values and their bytes; the stored file's
     length in bytes is :attr:`file_size`.
+
+    The frame rate is :attr:`fps`, an exact :class:`~fractions.Fraction`, as
+    in ``Video(fps=...)``; :attr:`rate` is the same value, named after the
+    metadata key that stores it. :attr:`metadata` is a copy of the stored
+    metadata, as written, with no defaults filled in.
     """
 
     __slots__ = ("_file_size",)
@@ -74,12 +80,43 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
         self._file_size: int | None = None
 
     @property
+    def metadata(self) -> dict[str, Any]:
+        """
+        A copy of the stored metadata, the JSON the database column holds.
+
+        Changing the copy does not change the reference. Keys that earlier
+        versions did not write are absent, not filled in: the properties
+        (:attr:`provenance`, :attr:`file_size`, ...) give their defaults.
+        """
+        return copy.deepcopy(dict(self._meta))
+
+    @property
+    def size_recorded(self) -> bool:
+        """
+        Whether the metadata records the stored file's ``size``.
+
+        False for rows written by earlier versions; :attr:`file_size` then
+        asks the store.
+        """
+        return self._meta.get("size") is not None
+
+    @property
     def fps(self) -> Fraction:
-        """Frames per second, as stored."""
+        """
+        Frames per second, exactly, as a :class:`~fractions.Fraction`.
+
+        From the metadata's ``rate``, or, for metadata without it, from its
+        ``fps`` read as :class:`Video` reads a float rate.
+        """
         rate = self._meta.get("rate")
         if rate is not None:
             return Fraction(rate)
         return _frame_rate(self._meta["fps"])
+
+    @property
+    def rate(self) -> Fraction:
+        """The same exact frame rate as :attr:`fps`, named after the metadata's ``rate``."""
+        return self.fps
 
     @property
     def gop(self) -> int | None:
@@ -258,9 +295,38 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
         """
         _check_leading(self.read_head, size=self.file_size)
 
-    def compare(self, original: Any, *, frame_axis: int = 0) -> Quality:
+    @overload
+    def compare(
+        self,
+        original: Any,
+        *,
+        frame_axis: int = ...,
+        return_frames: Literal[False] = ...,
+    ) -> Quality: ...
+
+    @overload
+    def compare(
+        self,
+        original: Any,
+        *,
+        frame_axis: int = ...,
+        return_frames: Literal[True],
+    ) -> tuple[Quality, npt.NDArray[np.uint8]]: ...
+
+    @overload
+    def compare(
+        self, original: Any, *, frame_axis: int = ..., return_frames: bool
+    ) -> Quality | tuple[Quality, npt.NDArray[np.uint8]]: ...
+
+    def compare(
+        self, original: Any, *, frame_axis: int = 0, return_frames: bool = False
+    ) -> Quality | tuple[Quality, npt.NDArray[np.uint8]]:
         """
         Decode every frame and compare it with the original, frame by frame.
+
+        The decoded frames are not kept on the reference, unless :meth:`load`
+        has already decoded them; pass ``return_frames=True`` to get them
+        without decoding the video a second time.
 
         Parameters
         ----------
@@ -269,15 +335,23 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
             :class:`Video` (``frame_axis``; a channel axis of length 1).
         frame_axis : int
             ``0`` or ``-1``, as for :class:`Video`.
+        return_frames : bool
+            Also return the decoded frames.
 
         Returns
         -------
-        Quality
-            Per-frame PSNR and peak absolute error; see :func:`quality`.
+        Quality, or (Quality, numpy.ndarray)
+            Per-frame PSNR and peak absolute error; see :func:`quality`. With
+            ``return_frames=True``, also the decoded frames, frames first,
+            with the stored shape.
         """
         frames = np.asarray(original)
         if isinstance(frame_axis, bool) or frame_axis not in (0, -1):
             msg = f"<mp4> needs frame_axis 0 or -1, got {frame_axis!r}"
+            raise DataJointError(msg)
+        flag: Any = return_frames  # checked at runtime, whatever its annotation
+        if not isinstance(flag, bool):
+            msg = f"<mp4> needs return_frames as True or False, got {flag!r}"
             raise DataJointError(msg)
         if frames.dtype != np.uint8:
             msg = (
@@ -295,7 +369,9 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
                 f"stored video {self.shape}"
             )
             raise DataJointError(msg)
-        return quality(frames, self.frames())
+        decoded = self.frames()
+        result = quality(frames, decoded)
+        return (result, decoded) if return_frames else result
 
     # Frames
 

@@ -140,3 +140,29 @@ def test_ref_compare(layout: str) -> None:
         ref.compare(frames, frame_axis=1)
     with pytest.raises(dj.DataJointError, match=r"int16 of shape \(12, 32, 48, 1\)"):
         ref.compare(frames[..., None].astype(np.int16))
+    with pytest.raises(dj.DataJointError, match="return_frames"):
+        ref.compare(frames, return_frames=1)  # type: ignore[call-overload]
+
+
+def test_ref_compare_returns_frames() -> None:
+    """return_frames gives the frames compared, decoded once, not kept."""
+    frames = _content("smooth+noise", 32, 48, 12)
+    mp4 = encode_mp4(Video(frames, fps=30, gop=6))
+    meta = {"path": "m.mp4", "store": None, "dtype": "uint8",
+            "shape": list(frames.shape), "rate": "30"}  # fmt: skip
+    store = MemoryBackend({"m.mp4": mp4})
+    ref = Mp4Ref(meta, store)
+    result, decoded = ref.compare(frames, return_frames=True)
+    assert store.reads == 1
+    assert not ref.is_loaded
+    np.testing.assert_array_equal(decoded, decode_gray(mp4))
+    expected = quality(frames, decoded)
+    np.testing.assert_array_equal(result.psnr, expected.psnr)
+    np.testing.assert_array_equal(result.peak, expected.peak)
+    assert isinstance(ref.compare(frames, return_frames=False), Quality)
+    assert store.reads == 2
+    # after load(), compare decodes nothing more
+    ref.load()
+    _, again = ref.compare(frames, return_frames=True)
+    assert store.reads == 3
+    np.testing.assert_array_equal(again, decoded)

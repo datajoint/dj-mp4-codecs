@@ -308,24 +308,36 @@ deleted.
 
 Fetch returns an `Mp4Ref`:
 
-| expression                      | result                                                        |
-| ------------------------------- | ------------------------------------------------------------- |
-| `ref.shape`, `ref.dtype`        | as stored, without I/O                                        |
-| `ref.fps`, `ref.gop`            | the frame rate as a `Fraction`, and the keyframe interval     |
-| `ref.crf`                       | the x264 constant rate factor, or `None` for a remuxed video  |
-| `ref.provenance`                | `"encode"`, `"remux"`, or `"transcode"`                       |
-| `ref.lossless`                  | whether the stored coded frames are the inserted ones         |
-| `ref.retimed`                   | whether `fps=` replaced the source's timing                   |
-| `ref.poster_path`               | the poster's store path, or `None`                            |
-| `ref.poster()`                  | the poster image, downloaded and decoded                      |
-| `ref.file_size`                 | the stored MP4 file's length in bytes                         |
-| `ref.read_head(n=65536)`        | the file's first `n` bytes, read as a byte range              |
-| `ref.open()`                    | the stored file, as a seekable binary file object             |
-| `ref.check()`                   | `check_mp4` on the file's leading bytes                       |
-| `ref.compare(original)`         | each frame's PSNR and peak error against `original`           |
-| `ref[i]`, `ref.frame(i)`        | one frame                                                     |
-| `ref[a:b]`, `ref.frames(a, b)`  | frames `a` to `b - 1`, decoded from the keyframe at or before |
-| `ref.load()`, `np.asarray(ref)` | every frame, cached on the reference                          |
+| expression                             | result                                                         |
+| -------------------------------------- | -------------------------------------------------------------- |
+| `ref.shape`, `ref.dtype`               | as stored, without I/O                                         |
+| `ref.fps`, `ref.rate`                  | the frame rate, exactly, as a `Fraction`: one value, two names |
+| `ref.gop`                              | the keyframe interval                                          |
+| `ref.crf`                              | the x264 constant rate factor, or `None` for a remuxed video   |
+| `ref.provenance`                       | `"encode"`, `"remux"`, or `"transcode"`                        |
+| `ref.lossless`                         | whether the stored coded frames are the inserted ones          |
+| `ref.retimed`                          | whether `fps=` replaced the source's timing                    |
+| `ref.poster_path`                      | the poster's store path, or `None`                             |
+| `ref.poster()`                         | the poster image, downloaded and decoded                       |
+| `ref.metadata`                         | a copy of the stored metadata (below), as a `dict`             |
+| `ref.file_size`                        | the stored MP4 file's length in bytes                          |
+| `ref.size_recorded`                    | whether the metadata records `size`                            |
+| `ref.read_head(n=65536)`               | the file's first `n` bytes, read as a byte range               |
+| `ref.open()`                           | the stored file, as a seekable binary file object              |
+| `ref.check()`                          | `check_mp4` on the file's leading bytes                        |
+| `ref.compare(original)`                | each frame's PSNR and peak error against `original`            |
+| `ref.compare(..., return_frames=True)` | that, and the decoded frames                                   |
+| `ref[i]`, `ref.frame(i)`               | one frame                                                      |
+| `ref[a:b]`, `ref.frames(a, b)`         | frames `a` to `b - 1`, decoded from the keyframe at or before  |
+| `ref.load()`, `np.asarray(ref)`        | every frame, cached on the reference                           |
+
+**Fetching many rows.** `fetch1()` and `to_dicts()` (and `fetch(as_dict=True)`)
+return one `Mp4Ref` per row and decode nothing. `to_arrays()` and `fetch()`,
+with or without naming the column, put the column's values into a NumPy array,
+and NumPy reads each `Mp4Ref`, as it reads any `NpyRef`, as an array: every
+video is downloaded and decoded. `fetch("movie")` and `to_arrays("movie")` then
+stack videos of one shape into one (rows, frames, height, width[, 3]) array. Use
+`to_dicts()` to keep the references lazy.
 
 Grayscale videos are returned as (frames, height, width) from the luma plane,
 RGB and remuxed videos as (frames, height, width, 3). Values are `uint8`.
@@ -333,11 +345,12 @@ RGB and remuxed videos as (frames, height, width, 3). Values are `uint8`.
 **The stored file.** `file_size`, `read_head`, `open`, and `check` do not need
 PyAV. `file_size` comes from the metadata's `size`; for rows written by earlier
 versions, which lack it, the store is asked once and the answer kept on the
-reference. `ref.size` and `ref.nbytes` keep their meaning from `NpyRef` and
-NumPy: the number of decoded values and their bytes. `read_head` reads a byte
-range on stores whose file system can (S3, local folders), so it does not
-download the file. `open()` returns the store's file object, to use as a context
-manager:
+reference (not written to the metadata). `size_recorded` says which: it is
+`False` when the metadata lacks `size`. `ref.size` and `ref.nbytes` keep their
+meaning from `NpyRef` and NumPy: the number of decoded values and their bytes.
+`read_head` reads a byte range on stores whose file system can (S3, local
+folders), so it does not download the file. `open()` returns the store's file
+object, to use as a context manager:
 
 ```python
 with ref.open() as f:
@@ -401,6 +414,13 @@ The database column holds JSON:
 | `retimed`                | `true` when `fps=` gave a rate other than the one the source's timestamps give   |
 | `poster`, `poster_frame` | the poster's path and the frame it shows; absent without a poster                |
 
+The frame rate is stored twice: `rate`, the exact fraction, which the reference
+reads, and `fps`, the same rate as a float, for queries in SQL. In Python the
+rate is `fps` throughout: `Video(fps=...)`, `VideoFile(fps=...)`, and `ref.fps`,
+always an exact `Fraction`; `ref.rate` is the same `Fraction`, named after the
+metadata key. `ref.metadata` returns a copy of this JSON as it is stored: keys
+an earlier version did not write are absent from it, not filled in.
+
 Metadata written by earlier versions lacks `size`, `provenance`, `lossless`,
 `retimed`, and `poster`; `Mp4Ref` reads it as an encoded video, not retimed,
 without a poster, and asks the store for the file's size when it is needed.
@@ -418,13 +438,20 @@ from dj_mp4_codecs import quality
 
 ref.compare(frames)  # decodes the stored video; per-frame PSNR and peak error
 quality(frames, decoded).summary()  # psnr_min/mean/max, peak_min/mean/max
+
+# the decoded frames too, from the same single decode
+result, decoded = ref.compare(frames, return_frames=True)
 ```
 
 `quality(original, decoded)` returns a `Quality` with `psnr` (dB per frame, from
 the mean squared error, `inf` for an exact frame) and `peak` (the largest
 absolute difference in each frame), and `summary()` gives their least, mean, and
-greatest values. It is pure NumPy. Store frames whose every value must come back
-within a bound, or exactly, with `<npy@>` instead.
+greatest values. It is pure NumPy. `ref.compare(original)` decodes the stored
+video and returns `quality(original, decoded)`; it does not keep the decoded
+frames on the reference (unless `ref.load()` already has), so to compare and
+also use the frames, pass `return_frames=True`, which returns
+`(quality, decoded)` without decoding twice. Store frames whose every value must
+come back within a bound, or exactly, with `<npy@>` instead.
 
 The encoder writes no B-frames: every frame between keyframes is a P-frame,
 which the tests check from the decoded picture types. It gives keyframes the

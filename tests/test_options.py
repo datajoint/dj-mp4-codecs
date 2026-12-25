@@ -91,7 +91,26 @@ def test_metadata(store: MemoryBackend) -> None:
     }
     ref = _fetch(stored)
     assert ref.fps == Fraction(30000, 1001)
+    assert ref.rate == ref.fps
+    assert isinstance(ref.rate, Fraction)
     assert (ref.gop, ref.crf, ref.poster_path, ref.poster_frame) == (5, 20, None, None)
+    assert ref.metadata == stored
+    assert ref.size_recorded
+    assert store.reads == 0
+
+
+def test_metadata_is_a_copy(store: MemoryBackend) -> None:
+    stored = _insert(Video(pattern(4, 16, 16), fps=30))
+    ref = _fetch(stored)
+    copied = ref.metadata
+    assert copied == stored
+    copied["shape"].append(1)
+    copied["rate"] = "60"
+    assert ref.shape == (4, 16, 16, 3)
+    assert ref.rate == 30
+    assert ref.metadata == stored
+    with pytest.raises(AttributeError):
+        ref.metadata = {}  # type: ignore[misc]
     assert store.reads == 0
 
 
@@ -133,14 +152,17 @@ def test_metadata_of_earlier_versions() -> None:
     assert ref.poster_frame is None
     assert ref.retimed is False
     assert ref.fps == 30
+    assert ref.rate == 30
     assert (ref.gop, ref.crf) == (30, 18)
+    # the keys it lacks stay absent from the copy; size is not recorded
+    assert ref.metadata == old
+    assert ref.size_recorded is False
     assert Mp4Codec().referenced_paths(old) == [(PATH, None)]
     with pytest.raises(dj.DataJointError, match="without a poster"):
         ref.poster()
     # fps alone, as a number
-    assert Mp4Ref({**old, "rate": None, "fps": 29.97}, MemoryBackend()).fps == Fraction(
-        2997, 100
-    )
+    fps_only = Mp4Ref({**old, "rate": None, "fps": 29.97}, MemoryBackend())
+    assert fps_only.fps == fps_only.rate == Fraction(2997, 100)
 
 
 # The frame axis
@@ -404,9 +426,13 @@ def test_file_size_of_earlier_metadata() -> None:
            "fps": 30.0, "rate": "30"}  # fmt: skip
     backend = MemoryBackend({PATH: data})
     ref = Mp4Ref(old, backend)
+    assert not ref.size_recorded
     assert ref.file_size == len(data)
     assert ref.file_size == len(data)
     assert (backend.sizes, backend.reads) == (1, 0)
+    # asking the store does not record the size in the metadata
+    assert not ref.size_recorded
+    assert "size" not in ref.metadata
 
     class NoSize:
         def get_buffer(self, path: str) -> bytes:

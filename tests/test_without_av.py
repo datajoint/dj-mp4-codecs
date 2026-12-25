@@ -41,7 +41,9 @@ def test_metadata_without_av() -> None:
     ref = Mp4Ref(META, MemoryBackend())
     assert ref.shape == (4, 16, 16, 3)
     assert ref.dtype == np.dtype(np.uint8)
-    assert str(ref.fps) == "30000/1001"
+    assert str(ref.fps) == str(ref.rate) == "30000/1001"
+    assert ref.metadata == META
+    assert ref.size_recorded == ("size" in META)
     assert (ref.provenance, ref.poster_path) == ("encode", "m.png")
     assert Mp4Codec().referenced_paths(META) == [("m.mp4", None), ("m.png", None)]
 
