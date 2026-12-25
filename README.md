@@ -352,8 +352,11 @@ a file that ends before `moov` does.
 Reads place each decoded frame by its presentation timestamp, so videos with
 B-frames read correctly, and if a seek lands on a keyframe after the first frame
 asked for, the read seeks further back. The tests check `frame(i)` and
-`frames(a, b)` against a full decode for keyframe gaps of up to 250 frames, with
-and without B-frames, at the first and last frames and across keyframes.
+`frames(a, b)` against PyAV's own full decode of the file, from the first frame
+on, not through the codec's reader: for keyframe gaps of up to 250 frames, with
+and without B-frames (remuxed, at 30 and 30000/1001 fps, closed and open GOPs),
+at the first and last frames, across keyframes, and in consecutive chunks of 1,
+37, 250, and 251 frames.
 
 #### Stored metadata
 

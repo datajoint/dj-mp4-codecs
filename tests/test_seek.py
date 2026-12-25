@@ -1,4 +1,9 @@
-"""Random access: frame(i) and frames(a, b) equal the same frames of a full decode."""
+"""
+Random access: frame(i) and frames(a, b) equal the same frames of a full decode.
+
+The full decode is PyAV's own, frame after frame from the start of the file
+(``decode_all``, ``decode_gray``), not the codec's reader.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +17,7 @@ import pytest
 
 from dj_mp4_codecs import Mp4Ref, Video, VideoFile, _read, encode_mp4
 
-from .media import MemoryBackend, decode_all, movie, pattern
+from .media import MemoryBackend, decode_all, decode_gray, movie, pattern
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -70,6 +75,32 @@ SOURCES: dict[str, tuple[Callable[[], bytes], Fraction, list[int]]] = {
         ),
         Fraction(30000, 1001),
         list(range(0, COUNT, 100)),
+    ),
+    "remux b-frames gop 250 ntsc": (
+        lambda: encode_mp4(
+            VideoFile(
+                movie(COUNT, 16, 32, gop=250, bframes=3, rate=Fraction(30000, 1001))
+            )
+        ),
+        Fraction(30000, 1001),
+        [0, 250, 500],
+    ),
+    "remux open gop ntsc": (
+        lambda: encode_mp4(
+            VideoFile(
+                movie(
+                    COUNT,
+                    16,
+                    32,
+                    gop=120,
+                    bframes=3,
+                    open_gop=True,
+                    rate=Fraction(30000, 1001),
+                )
+            )
+        ),
+        Fraction(30000, 1001),
+        list(range(0, COUNT, 120)),
     ),
     "remux open gop": (
         lambda: encode_mp4(
@@ -131,14 +162,44 @@ def test_slices_equal_full_decode(
     np.testing.assert_array_equal(np.asarray(ref), full)
 
 
-def test_gray_seek() -> None:
+@pytest.mark.parametrize("chunk", [1, 37, 250, 251])
+def test_chunked_reads_equal_full_decode(
+    case: tuple[bytes, Fraction, list[int], np.ndarray], chunk: int
+) -> None:
+    """Reading the whole video in consecutive chunks, each from a fresh reference."""
+    mp4, rate, _, full = case
+    if chunk == 1:  # frame by frame is slow: every 7th frame and its neighbor
+        starts = range(0, COUNT, 7)
+        for start in starts:
+            stop = min(start + 2, COUNT)
+            np.testing.assert_array_equal(
+                _ref(mp4, rate).frames(start, stop),
+                full[start:stop],
+                err_msg=str(start),
+            )
+        return
+    parts = [_ref(mp4, rate).frames(a, a + chunk) for a in range(0, COUNT, chunk)]
+    np.testing.assert_array_equal(np.concatenate(parts), full)
+    # and from one reference, which keeps nothing between reads
+    ref = _ref(mp4, rate)
+    parts = [ref.frames(a, a + chunk) for a in range(0, COUNT, chunk)]
+    assert not ref.is_loaded
+    np.testing.assert_array_equal(np.concatenate(parts), full)
+
+
+@pytest.mark.parametrize("rate", [Fraction(25), Fraction(30000, 1001)])
+def test_gray_seek(rate: Fraction) -> None:
     frames = pattern(300, 16, 32, gray=True)
-    mp4 = encode_mp4(Video(frames, fps=25, gop=250))
-    ref = _ref(mp4, Fraction(25), gray=True)
-    full = ref.load()
-    fresh = _ref(mp4, Fraction(25), gray=True)
-    for start, stop in [(0, 1), (249, 251), (250, 251), (299, 300), (100, 260)]:
+    mp4 = encode_mp4(Video(frames, fps=rate, gop=250))
+    full = decode_gray(mp4)  # PyAV's own decode, not the reader
+    assert full.shape == frames.shape
+    ranges = [(0, 1), (249, 251), (250, 251), (299, 300), (100, 260), (0, 300)]
+    for start, stop in ranges:
+        fresh = _ref(mp4, rate, gray=True)
         np.testing.assert_array_equal(fresh.frames(start, stop), full[start:stop])
+    ref = _ref(mp4, rate, gray=True)
+    for index in (0, 1, 249, 250, 251, 299, -1):
+        np.testing.assert_array_equal(ref.frame(index), full[index])
 
 
 class _LateSeek:
