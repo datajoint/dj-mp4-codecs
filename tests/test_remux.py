@@ -15,6 +15,7 @@ import pytest
 from dj_mp4_codecs import Mp4Codec, VideoFile, check_mp4, encode_mp4
 
 from .media import (
+    b_frames,
     decode_all,
     full_box_table,
     hevc_movie,
@@ -132,8 +133,23 @@ def test_variable_rate_in_milliseconds_refused() -> None:
         encode_mp4(VideoFile(source, transcode=True))
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        movie(60, bframes=3, gop=25),
+        movie(120, bframes=3, gop=30, open_gop=True),
+        movie(rate=Fraction(30000, 1001), bframes=2),
+    ],
+    ids=["b-frames", "open gop", "ntsc"],
+)
+def test_b_frame_sources_have_b_frames(source: bytes) -> None:
+    """The sources asked for with B-frames have them, so the tests cover them."""
+    assert b_frames(source) > 0
+
+
 def test_retime_with_b_frames() -> None:
     source = movie(30, bframes=3, gop=10)
+    assert b_frames(source) > 0
     stored = encode_mp4(VideoFile(source, fps=Fraction(50)))
     assert _rate(stored) == 50
     np.testing.assert_array_equal(decode_all(stored), decode_all(source))

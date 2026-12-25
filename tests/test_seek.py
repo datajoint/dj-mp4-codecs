@@ -17,7 +17,14 @@ import pytest
 
 from dj_mp4_codecs import Mp4Ref, Video, VideoFile, _read, encode_mp4
 
-from .media import MemoryBackend, decode_all, decode_gray, movie, pattern
+from .media import (
+    MemoryBackend,
+    b_frames,
+    decode_all,
+    decode_gray,
+    movie,
+    pattern,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -118,6 +125,8 @@ def case(
 ) -> tuple[bytes, Fraction, list[int], np.ndarray]:
     make, rate, keyframes = SOURCES[request.param]
     mp4 = make()
+    # the remuxed sources are there for their B-frames: check they have them
+    assert (b_frames(mp4) > 0) == request.param.startswith("remux")
     return mp4, rate, keyframes, decode_all(mp4)
 
 
@@ -168,7 +177,7 @@ def test_chunked_reads_equal_full_decode(
 ) -> None:
     """Reading the whole video in consecutive chunks, each from a fresh reference."""
     mp4, rate, _, full = case
-    if chunk == 1:  # frame by frame is slow: every 7th frame and its neighbor
+    if chunk == 1:  # frame by frame is slow: 2 frames from every 7th on
         starts = range(0, COUNT, 7)
         for start in starts:
             stop = min(start + 2, COUNT)

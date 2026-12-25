@@ -10,7 +10,7 @@ import pytest
 
 from dj_mp4_codecs import Mp4Ref, Video, VideoFile, check_mp4
 
-from .media import decode_all, movie, packets, unchecked
+from .media import b_frames, decode_all, movie, packets, unchecked
 
 FRAMES, HEIGHT, WIDTH = 24, 32, 48
 # each frame a flat gray level that identifies it
@@ -102,6 +102,7 @@ def test_insert_refuses(schema: dj.Schema, value: object) -> None:
 def test_remux_roundtrip(schema: dj.Schema) -> None:
     recording = _table(schema)
     source = movie(60, gop=25, bframes=3, rate=Fraction(30000, 1001))
+    assert b_frames(source) > 0
     recording.insert1({"id": 1, "movie": VideoFile(source)})
     ref = (recording & {"id": 1}).fetch1("movie")
     assert ref.provenance == "remux"

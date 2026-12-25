@@ -148,6 +148,10 @@ def movie(
                     params = (
                         f"scenecut=0:keyint={gop}:min-keyint={gop}:bframes={bframes}"
                     )
+                    if bframes:
+                        # x264 picks no B-frames for these smooth frames on
+                        # its own; b-adapt=0 makes it use them all
+                        params += ":b-adapt=0"
                     if open_gop:
                         params += ":open-gop=1"
                     stream.options = {"x264-params": params}
@@ -286,6 +290,11 @@ def frame_types(data: bytes) -> list[str]:
     with av.open(io.BytesIO(data)) as container:
         kinds = av.video.frame.PictureType
         return [kinds(int(f.pict_type)).name for f in container.decode(video=0)]
+
+
+def b_frames(data: bytes) -> int:
+    """The number of B-frames in the first video stream."""
+    return frame_types(data).count("B")
 
 
 def decode_gray(data: bytes) -> npt.NDArray[np.uint8]:
