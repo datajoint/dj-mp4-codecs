@@ -39,7 +39,8 @@ dependencies = [
 [project.optional-dependencies]
 # PyAV, with its own FFmpeg build, encodes, remuxes, and decodes videos.
 # Without it the package still imports, and stored metadata still reads.
-av = ["av>=14"]
+# PyAV 14 remuxes H.264 files without keeping their coded frames, so 15 is the floor.
+av = ["av>=15"]
 
 [project.urls]
 Homepage = "https://github.com/datajoint/dj-mp4-codecs"
@@ -49,7 +50,7 @@ Documentation = "https://github.com/datajoint/dj-mp4-codecs#readme"
 
 [dependency-groups]
 test = [
-  "av>=14",
+  "av>=15",
   "pytest >=9",
   "pytest-cov >=7",
   "minio>=7.2",

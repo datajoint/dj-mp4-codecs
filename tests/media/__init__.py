@@ -140,11 +140,13 @@ def movie(
             streams: list[Any] = []
             for _ in range(0 if audio_only else videos):
                 stream = container.add_stream(codec, rate=rate)
-                stream.width, stream.height, stream.pix_fmt = width, height, pix_fmt
                 stream.time_base = time_base or 1 / rate
-                stream.codec_context.gop_size = gop
+                # on the codec context, not the stream: PyAV 19 deprecates that
+                context = stream.codec_context
+                context.width, context.height, context.pix_fmt = width, height, pix_fmt
+                context.gop_size = gop
                 if codec == "libx264":
-                    stream.codec_context.max_b_frames = bframes
+                    context.max_b_frames = bframes
                     params = (
                         f"scenecut=0:keyint={gop}:min-keyint={gop}:bframes={bframes}"
                     )
@@ -154,9 +156,9 @@ def movie(
                         params += ":b-adapt=0"
                     if open_gop:
                         params += ":open-gop=1"
-                    stream.options = {"x264-params": params}
+                    context.options = {"x264-params": params}
                 elif codec == "libx265":
-                    stream.options = {"x265-params": "log-level=none"}
+                    context.options = {"x265-params": "log-level=none"}
                 streams.append(stream)
             sound: Any = (
                 container.add_stream("aac", rate=48000) if audio or audio_only else None
@@ -193,8 +195,10 @@ def with_cover_art(source: bytes) -> bytes:
             stream = original.streams.video[0]
             target = container.add_stream_from_template(stream)
             picture = container.add_stream("png")
-            picture.width, picture.height, picture.pix_fmt = 16, 16, "rgb24"
-            picture.disposition = av.stream.Disposition.attached_pic
+            context = picture.codec_context
+            context.width, context.height, context.pix_fmt = 16, 16, "rgb24"
+            # an int: PyAV before 18 refuses the flag itself
+            picture.disposition = av.stream.Disposition.attached_pic.value
             for packet in original.demux(stream):
                 if packet.dts is None:
                     continue

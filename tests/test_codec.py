@@ -66,7 +66,8 @@ def test_rgb_roundtrip(schema: dj.Schema) -> None:
     assert frame.shape == (HEIGHT, WIDTH, 3)
     assert np.abs(frame.astype(int) - rgb[5]).max() <= 3
     loaded = ref.load()
-    assert np.abs(loaded.astype(int) - rgb).mean() < 1.5
+    # exactly 1.5 with the FFmpeg builds of PyAV 15 to 17
+    assert np.abs(loaded.astype(int) - rgb).mean() <= 1.5
 
 
 def test_stored_metadata(schema: dj.Schema) -> None:

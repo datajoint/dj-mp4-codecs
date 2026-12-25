@@ -1289,7 +1289,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "av", marker = "extra == 'av'", specifier = ">=14" },
+    { name = "av", marker = "extra == 'av'", specifier = ">=15" },
     { name = "datajoint", specifier = ">=2.3.4" },
     { name = "numpy", specifier = ">=2.0" },
 ]
@@ -1297,7 +1297,7 @@ provides-extras = ["av"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "av", specifier = ">=14" },
+    { name = "av", specifier = ">=15" },
     { name = "minio", specifier = ">=7.2" },
     { name = "pytest", specifier = ">=9" },
     { name = "pytest-cov", specifier = ">=7" },
@@ -1313,7 +1313,7 @@ docs = [
     { name = "pyyaml", specifier = ">=6.0.1" },
 ]
 test = [
-    { name = "av", specifier = ">=14" },
+    { name = "av", specifier = ">=15" },
     { name = "minio", specifier = ">=7.2" },
     { name = "pytest", specifier = ">=9" },
     { name = "pytest-cov", specifier = ">=7" },

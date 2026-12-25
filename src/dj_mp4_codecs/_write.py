@@ -114,12 +114,15 @@ def _encode_frames(
         str(path), "w", format="mp4", options={"movflags": "+faststart"}
     ) as container:
         stream = container.add_stream("libx264", rate=rate)
-        stream.width, stream.height = width, height
-        stream.pix_fmt = PIX_FMT
         stream.time_base = 1 / rate
-        stream.codec_context.gop_size = gop
-        stream.codec_context.max_b_frames = 0
-        stream.options = {
+        # Encoder settings go on the codec context: PyAV 19 deprecates setting
+        # them through the stream, and every PyAV the codec supports has them.
+        context = stream.codec_context
+        context.width, context.height = width, height
+        context.pix_fmt = PIX_FMT
+        context.gop_size = gop
+        context.max_b_frames = 0
+        context.options = {
             "profile": PROFILE,
             "preset": "medium",
             "crf": str(crf),

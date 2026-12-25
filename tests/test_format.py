@@ -346,9 +346,11 @@ def test_refuses_a_video_changed_after_it_was_made() -> None:
     """The codec checks again on insert: an array can change shape in place."""
     frames = np.zeros((2, 4, 4), np.uint8)
     value = Video(frames, fps=30)
-    frames.shape = (2, 2, 8)
+    # resize changes the array itself, as the Video holds it; assigning to
+    # .shape would too, but NumPy 2.5 deprecates that
+    frames.resize((2, 2, 8), refcheck=False)
     Mp4Codec().validate(value)
-    frames.shape = (4, 8)  # one image, no frame axis
+    frames.resize((4, 8), refcheck=False)  # one image, no frame axis
     with pytest.raises(dj.DataJointError, match="frames of shape"):
         Mp4Codec().validate(value)
     with pytest.raises(dj.DataJointError, match="frames of shape"):
@@ -400,7 +402,7 @@ def test_encoder_errors_are_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
     from dj_mp4_codecs import _write  # noqa: PLC0415
 
     def fail(*_: object, **__: object) -> int:
-        raise av.error.ArgumentError(22, "refused by libx264")
+        raise av.error.FFmpegError(22, "refused by libx264")
 
     monkeypatch.setattr(_write, "_encode_frames", fail)
     with pytest.raises(dj.DataJointError, match="<mp4> encoding failed"):
