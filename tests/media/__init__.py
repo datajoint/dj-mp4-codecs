@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import struct
 import subprocess
 import sys
@@ -280,36 +281,32 @@ class MemoryBackend:
         self.files[path] = Path(local).read_bytes()
 
 
-_X265_PROBE = """
-import io, av, numpy as np
-out = io.BytesIO()
-with av.open(out, "w", format="mp4") as c:
-    s = c.add_stream("libx265", rate=30)
-    s.width, s.height, s.pix_fmt = 64, 64, "yuv420p"
-    for _ in range(2):
-        for p in s.encode(av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), np.uint8), format="rgb24")):
-            c.mux(p)
-    for p in s.encode():
-        c.mux(p)
-"""
-
-
-def _x265_works() -> bool:
-    """Whether PyAV's libx265 encodes here. On some CI runners it aborts the
-    process, which no try/except can catch, so it is tried in a subprocess."""
+def _hevc_in_subprocess() -> bytes:
+    """The HEVC test movie, made in a subprocess. PyAV's bundled libx265 aborts
+    the interpreter on some platforms (seen on CI runners), which no
+    try/except can catch; there this returns empty bytes and the HEVC cases
+    skip."""
+    root = str(Path(__file__).resolve().parents[2])
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from tests.media import movie; "
+        "sys.stdout.buffer.write(movie(codec='libx265'))"
+    )
     try:
         result = subprocess.run(
-            [sys.executable, "-c", _X265_PROBE],
+            [sys.executable, "-c", code, root],
             capture_output=True,
-            timeout=120,
+            timeout=300,
             check=False,
+            env={**os.environ, "DJ_MP4_TESTS_NO_HEVC": "1"},
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0
+        return b""
+    return result.stdout if result.returncode == 0 else b""
 
 
-X265 = _x265_works()
+_HEVC = b"" if os.environ.get("DJ_MP4_TESTS_NO_HEVC") else _hevc_in_subprocess()
+X265 = bool(_HEVC)
 needs_x265 = pytest.mark.skipif(
     not X265, reason="PyAV's libx265 does not run on this platform"
 )
@@ -317,4 +314,4 @@ needs_x265 = pytest.mark.skipif(
 
 def hevc_movie() -> bytes:
     """An HEVC movie, or empty bytes where libx265 does not run (its tests skip)."""
-    return movie(codec="libx265") if X265 else b""
+    return _HEVC
