@@ -132,6 +132,7 @@ def test_stored_file(schema: dj.Schema) -> None:
     old = dict(ref._meta)
     del old["size"]
     assert Mp4Ref(old, ref._backend).file_size == len(data)
+    np.testing.assert_array_equal(ref.compare(NUMBERED).peak <= 3, True)
 
 
 def test_poster_is_collected_with_the_movie(schema: dj.Schema) -> None:

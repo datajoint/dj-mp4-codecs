@@ -16,6 +16,7 @@ from datajoint.errors import MissingExternalFile
 
 from ._format import _check_leading
 from ._png import decode_png, encode_png
+from ._quality import Quality, quality
 from ._read import read_frames
 from ._values import (
     CODEC,
@@ -35,7 +36,16 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
-__all__ = ["Mp4Codec", "Mp4Ref", "Video", "VideoFile", "encode_mp4", "read_frames"]
+__all__ = [
+    "Mp4Codec",
+    "Mp4Ref",
+    "Quality",
+    "Video",
+    "VideoFile",
+    "encode_mp4",
+    "quality",
+    "read_frames",
+]
 
 
 class Mp4Ref(NpyRef):  # type: ignore[misc]
@@ -220,6 +230,39 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
             If the stored file ends before its ``moov`` box does.
         """
         _check_leading(self.read_head)
+
+    def compare(self, original: Any, *, frame_axis: int = 0) -> Quality:
+        """
+        Decode every frame and compare it with the original, frame by frame.
+
+        Parameters
+        ----------
+        original : numpy.ndarray
+            The frames that were inserted, in the layout given to
+            :class:`Video` (``frame_axis``; a channel axis of length 1).
+        frame_axis : int
+            ``0`` or ``-1``, as for :class:`Video`.
+
+        Returns
+        -------
+        Quality
+            Per-frame PSNR and peak absolute error; see :func:`quality`.
+        """
+        frames = np.asarray(original)
+        if isinstance(frame_axis, bool) or frame_axis not in (0, -1):
+            msg = f"<mp4> needs frame_axis 0 or -1, got {frame_axis!r}"
+            raise DataJointError(msg)
+        if frame_axis == -1 and frames.ndim:
+            frames = np.moveaxis(frames, -1, 0)
+        if frames.ndim == 4 and frames.shape[3] == 1:
+            frames = frames[..., 0]
+        if frames.shape != self.shape:
+            msg = (
+                f"<mp4> the original frames have shape {frames.shape}, the "
+                f"stored video {self.shape}"
+            )
+            raise DataJointError(msg)
+        return quality(frames, self.frames())
 
     # Frames
 

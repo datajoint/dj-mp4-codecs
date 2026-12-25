@@ -41,6 +41,8 @@ H.264 is stored without re-encoding it, so it loses nothing more.
 - **The stored file, without PyAV**: `ref.file_size`, `ref.read_head()`,
   `ref.open()`, and `ref.check()` give the stored MP4 file's size, bytes, and
   format check
+- **Measured quality**: `quality()` and `ref.compare()` give each frame's PSNR
+  and peak error against the inserted frames
 - **Strict input**: values the codec cannot write as given are refused with a
   message saying why, never silently converted, when the `Video` or `VideoFile`
   is made
@@ -320,6 +322,7 @@ Fetch returns an `Mp4Ref`:
 | `ref.read_head(n=65536)`        | the file's first `n` bytes, read as a byte range              |
 | `ref.open()`                    | the stored file, as a seekable binary file object             |
 | `ref.check()`                   | `check_mp4` on the file's leading bytes                       |
+| `ref.compare(original)`         | each frame's PSNR and peak error against `original`           |
 | `ref[i]`, `ref.frame(i)`        | one frame                                                     |
 | `ref[a:b]`, `ref.frames(a, b)`  | frames `a` to `b - 1`, decoded from the keyframe at or before |
 | `ref.load()`, `np.asarray(ref)` | every frame, cached on the reference                          |
@@ -394,6 +397,75 @@ The database column holds JSON:
 Metadata written by earlier versions lacks `size`, `provenance`, `lossless`,
 `retimed`, and `poster`; `Mp4Ref` reads it as an encoded video, not retimed,
 without a poster, and asks the store for the file's size when it is needed.
+
+#### Quality
+
+`crf` sets the encoder's average quality, not a bound on any one frame's error,
+nor on any one pixel's. Over a video, frame PSNR varies with content and with
+where a frame falls between keyframes, and the largest error of a single pixel
+can be many times the mean error. To know the error of a stored video, measure
+it:
+
+```python
+from dj_mp4_codecs import quality
+
+ref.compare(frames)  # decodes the stored video; per-frame PSNR and peak error
+quality(frames, decoded).summary()  # psnr_min/mean/max, peak_min/mean/max
+```
+
+`quality(original, decoded)` returns a `Quality` with `psnr` (dB per frame, from
+the mean squared error, `inf` for an exact frame) and `peak` (the largest
+absolute difference in each frame), and `summary()` gives their least, mean, and
+greatest values. It is pure NumPy. Store frames whose every value must come back
+within a bound, or exactly, with `<npy@>` instead.
+
+The encoder writes no B-frames: every frame between keyframes is a P-frame,
+which the tests check from the decoded picture types. It gives keyframes the
+quantizer of the frames after them (x264 `ipratio=1.0`, where the default 1.4
+makes keyframes finer), so keyframes do not stand out as the best frames of
+every interval. Measured on synthetic 8-bit gray videos of 120 frames at 30 fps,
+`crf` 18, keyframes every 30 frames, decoded with PyAV (noise: uniform random
+values; smooth: a moving sine wave; smooth+noise: the wave plus Gaussian noise
+of standard deviation 6), with x264's default `ipratio` (1.4, as earlier
+versions encoded) and with 1.0:
+
+| content      | size    | `ipratio` | PSNR min / mean / max, dB | keyframes − others, dB | peak error min / mean / max | file, KiB |
+| ------------ | ------- | --------- | ------------------------- | ---------------------- | --------------------------- | --------- |
+| noise        | 126×216 | 1.4       | 31.4 / 31.5 / 34.5        | +2.3                   | 19 / 27.7 / 57              | 1614      |
+| noise        | 126×216 | 1.0       | 31.4 / 31.5 / 31.5        | +0.0                   | 25 / 27.9 / 57              | 1608      |
+| noise        | 90×160  | 1.4       | 31.4 / 31.5 / 34.6        | +2.3                   | 18 / 26.5 / 38              | 866       |
+| noise        | 90×160  | 1.0       | 31.4 / 31.5 / 31.6        | +0.1                   | 24 / 26.7 / 38              | 863       |
+| smooth       | 126×216 | 1.4       | 49.2 / 49.7 / 50.1        | +0.1                   | 3 / 3.9 / 5                 | 19        |
+| smooth       | 126×216 | 1.0       | 49.1 / 49.5 / 49.8        | −0.2                   | 3 / 4.1 / 5                 | 18        |
+| smooth       | 90×160  | 1.4       | 46.7 / 47.5 / 48.7        | +0.9                   | 4 / 5.0 / 7                 | 12        |
+| smooth       | 90×160  | 1.0       | 46.2 / 47.2 / 47.8        | +0.5                   | 4 / 5.0 / 7                 | 12        |
+| smooth+noise | 126×216 | 1.4       | 36.1 / 36.5 / 39.9        | +2.7                   | 10 / 19.0 / 23              | 515       |
+| smooth+noise | 126×216 | 1.0       | 36.0 / 36.4 / 37.0        | +0.6                   | 15 / 19.1 / 24              | 510       |
+| smooth+noise | 90×160  | 1.4       | 34.7 / 35.5 / 39.2        | +3.0                   | 12 / 20.7 / 27              | 238       |
+| smooth+noise | 90×160  | 1.0       | 34.8 / 35.4 / 36.3        | +0.7                   | 18 / 20.8 / 26              | 235       |
+
+For the noisy videos, the spread of frame PSNR (max − min), most of which was
+the keyframes' extra quality, falls from 3.1 to 4.5 dB to 0.1 to 1.5 dB; for the
+smooth ones from 0.9 to 2.0 dB to 0.7 to 1.6 dB. Files are 0.3 to 1.3 % smaller,
+the mean PSNR is 0 to 0.3 dB lower, and the worst frame's PSNR changes by −0.5
+to +0.1 dB. Peak errors hardly change: they follow `crf`. For the 90×160 videos,
+with `ipratio` 1.0:
+
+| content      | `crf` | PSNR min / mean / max, dB | peak error mean / max | file, KiB |
+| ------------ | ----- | ------------------------- | --------------------- | --------- |
+| noise        | 1     | 47.2 / 47.3 / 47.4        | 4.0 / 5               | 1683      |
+| noise        | 10    | 39.3 / 39.4 / 39.5        | 10.6 / 13             | 1192      |
+| noise        | 18    | 31.4 / 31.5 / 31.6        | 26.7 / 38             | 863       |
+| noise        | 23    | 26.3 / 26.4 / 26.5        | 47.8 / 57             | 660       |
+| smooth+noise | 1     | 50.4 / 50.6 / 50.9        | 3.0 / 3               | 933       |
+| smooth+noise | 10    | 43.8 / 44.0 / 44.2        | 6.5 / 9               | 588       |
+| smooth+noise | 18    | 34.8 / 35.4 / 36.3        | 20.8 / 26             | 235       |
+| smooth+noise | 23    | 32.1 / 32.3 / 32.6        | 25.4 / 33             | 28        |
+
+Noise is the hardest content there is for a video encoder, and recordings with
+much sensor noise behave like it: at `crf` 18 a pixel can be off by 20 to 40
+levels even though the frame's PSNR is above 30 dB. Even `crf` 1 is not
+lossless, since frames are converted to limited-range YUV.
 
 ## Checking files: `check_mp4`
 
@@ -473,7 +545,8 @@ Files encoded by the codec (`provenance` `encode` or `transcode`) also satisfy:
    are written as the luma plane with neutral chroma.
 9. **Regular keyframes, no B-frames.** The `stss` box lists samples 1, 1 +
    `gop`, 1 + 2 × `gop`, …: a keyframe exactly every `gop` frames, and no
-   others. There is no `ctts` box: frames are stored in display order.
+   others. Every keyframe is an I-frame and every other frame a P-frame. There
+   is no `ctts` box: frames are stored in display order.
 
 Remuxed files keep the source's profile (any 8-bit 4:2:0 H.264 profile, such as
 Baseline, Main, or High), color tags, keyframe positions, and B-frames.

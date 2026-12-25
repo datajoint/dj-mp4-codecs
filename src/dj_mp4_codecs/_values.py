@@ -43,8 +43,11 @@ _REMUX_PIX_FMTS = frozenset({"yuv420p", "yuvj420p"})
 # decode order is its display order and a read never starts more than `gop - 1`
 # frames before the frame asked for. The color tags say what the conversion from
 # RGB used (BT.601, limited range), so players convert back the same way.
+# ipratio=1 gives keyframes the quantizer of the frames between them, instead of
+# x264's default of a finer one (1.4 times the quality), so a keyframe is not
+# 2 to 4 dB better than the frames after it: see "Quality" in the README.
 _X264_PARAMS = (
-    "scenecut=0:bframes=0:colorprim=smpte170m:transfer=smpte170m:"
+    "scenecut=0:bframes=0:ipratio=1.0:colorprim=smpte170m:transfer=smpte170m:"
     "colormatrix=smpte170m:range=tv"
 )
 _INSTALL = "pip install 'dj-mp4-codecs[av]'"

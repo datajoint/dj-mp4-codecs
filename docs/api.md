@@ -30,3 +30,9 @@ validate - encode - decode - referenced_paths
 ::: dj_mp4_codecs.encode_mp4
 
 ::: dj_mp4_codecs.read_frames
+
+## quality
+
+::: dj_mp4_codecs.quality
+
+::: dj_mp4_codecs.Quality

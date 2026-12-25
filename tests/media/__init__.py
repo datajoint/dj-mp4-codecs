@@ -280,6 +280,24 @@ def unchecked(cls: type[Any], *args: Any, **fields: Any) -> Any:
     return value
 
 
+def frame_types(data: bytes) -> list[str]:
+    """The picture type of each decoded frame, in display order: I, P, or B."""
+    container: Any
+    with av.open(io.BytesIO(data)) as container:
+        kinds = av.video.frame.PictureType
+        return [kinds(int(f.pict_type)).name for f in container.decode(video=0)]
+
+
+def decode_gray(data: bytes) -> npt.NDArray[np.uint8]:
+    """Every frame of the first video stream, in display order, as luma."""
+    container: Any
+    with av.open(io.BytesIO(data)) as container:
+        frames: npt.NDArray[np.uint8] = np.stack(
+            [f.to_ndarray(format="gray") for f in container.decode(video=0)]
+        )
+    return frames
+
+
 class MemoryBackend:
     """A storage backend holding files in memory."""
 
