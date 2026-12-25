@@ -326,7 +326,10 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
 
         The decoded frames are not kept on the reference, unless :meth:`load`
         has already decoded them; pass ``return_frames=True`` to get them
-        without decoding the video a second time.
+        without decoding the video a second time. After :meth:`load`, the
+        returned frames are the reference's own, as :meth:`frames` returns
+        them, not a copy: writing into them changes what the reference
+        returns later.
 
         Parameters
         ----------

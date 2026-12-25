@@ -168,3 +168,5 @@ def test_ref_compare_returns_frames() -> None:
     _, again = ref.compare(frames, return_frames=True)
     assert store.reads == 3
     np.testing.assert_array_equal(again, decoded)
+    # and returns the reference's own frames, as load() does, not a copy
+    assert np.shares_memory(again, ref.load())
