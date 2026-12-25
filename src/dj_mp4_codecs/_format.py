@@ -188,7 +188,7 @@ _FIRST_READ = 1 << 16
 _MAX_READS = 8
 
 
-def _check_leading(read: Callable[[int], bytes]) -> None:
+def _check_leading(read: Callable[[int], bytes], size: int | None = None) -> None:
     """
     Run :func:`check_mp4` on as many leading bytes of a file as it needs.
 
@@ -198,15 +198,24 @@ def _check_leading(read: Callable[[int], bytes]) -> None:
     whose ``moov`` header lies in the first 64 KiB, as in every file the codec
     writes. Raises ``Mp4IncompleteError`` if the file ends before ``moov``
     does, or after ``_MAX_READS`` reads.
+
+    ``size``, the file's length if known, bounds the reads: a file whose boxes
+    claim to run past its end raises ``Mp4IncompleteError`` without reading more.
     """
     length = _FIRST_READ
     for _ in range(_MAX_READS):
-        head = read(length)
+        head = read(length if size is None else min(length, size))
         try:
             check_mp4(head)
         except Mp4IncompleteError as error:
             if len(head) < length or error.needed is None:
                 raise  # the file ends before moov does
+            if size is not None and error.needed > size:
+                msg = (
+                    f"the file ends at {size} bytes, before its boxes up to the "
+                    f"end of moov do ({error.needed} bytes)"
+                )
+                raise Mp4IncompleteError(msg, needed=error.needed) from None
             length = max(error.needed, 2 * length)
         else:
             return

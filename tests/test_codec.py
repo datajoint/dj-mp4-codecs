@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import struct
 from fractions import Fraction
 
 import datajoint as dj
 import numpy as np
 import pytest
+from datajoint.errors import MissingExternalFile
 
-from dj_mp4_codecs import Mp4Ref, Video, VideoFile, check_mp4
+from dj_mp4_codecs import Mp4IncompleteError, Mp4Ref, Video, VideoFile, check_mp4
 
 from .media import b_frames, decode_all, movie, packets, unchecked
 
@@ -134,6 +136,35 @@ def test_stored_file(schema: dj.Schema) -> None:
     del old["size"]
     assert Mp4Ref(old, ref._backend).file_size == len(data)
     np.testing.assert_array_equal(ref.compare(NUMBERED).peak <= 3, True)
+
+
+def test_broken_and_missing_stored_files(schema: dj.Schema) -> None:
+    """Through the store's own backend: a local folder or S3."""
+    recording = _table(schema)
+    recording.insert1({"id": 1, "movie": Video(NUMBERED, fps=30)})
+    ref = (recording & {"id": 1}).fetch1("movie")
+    backend = ref._backend
+    old = dict(ref._meta)
+    del old["size"]  # as earlier versions wrote it; the store gives the size
+    # a moov box that claims 2**62 bytes: refused without reading for them
+    ftyp = struct.pack(">I4s4sI4s", 20, b"ftyp", b"isom", 0, b"avc1")
+    broken = ref.path.removesuffix(".mp4") + "_broken.mp4"
+    moov = struct.pack(">I4sQ", 1, b"moov", 1 << 62) + bytes(100_000)
+    backend.put_buffer(ftyp + moov, broken)
+    with pytest.raises(Mp4IncompleteError, match="ends at 100036 bytes"):
+        Mp4Ref(old | {"path": broken}, backend).check()
+    backend.remove(broken)
+    backend.remove(ref.path)
+    gone = Mp4Ref(old, backend)
+    for read in (
+        lambda: gone.file_size,
+        gone.open,
+        gone.read_head,
+        gone.check,
+        lambda: gone[0],
+    ):
+        with pytest.raises(MissingExternalFile):
+            read()
 
 
 def test_poster_is_collected_with_the_movie(schema: dj.Schema) -> None:

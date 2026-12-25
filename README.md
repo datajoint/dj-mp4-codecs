@@ -346,8 +346,11 @@ with ref.open() as f:
 
 `check()` reads 64 KiB, and then up to the end of `moov` if that is further
 (eight reads at most), and runs `check_mp4` on it: two reads at most for the
-files the codec writes. It raises `Mp4FormatError`, or `Mp4IncompleteError` for
-a file that ends before `moov` does.
+files the codec writes. It never asks for more bytes than `file_size`. It raises
+`Mp4FormatError`, or `Mp4IncompleteError` for a file that ends before `moov`
+does, including one whose boxes claim to run past its end. A missing stored file
+raises DataJoint's `MissingExternalFile` from `file_size` (when the metadata
+lacks `size`), `read_head`, `open`, `check`, and frame reads.
 
 Reads place each decoded frame by its presentation timestamp, so videos with
 B-frames read correctly, and if a seek lands on a keyframe after the first frame

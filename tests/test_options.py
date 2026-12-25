@@ -18,6 +18,7 @@ from dj_mp4_codecs import Mp4Codec, Mp4Ref, Video, VideoFile, check_mp4, encode_
 from .media import MemoryBackend, decode_all, movie, packets, pattern, psnr
 
 if TYPE_CHECKING:
+    import io
     from pathlib import Path
 
 PATH = "s/t/id=1/movie_abc123.mp4"
@@ -451,7 +452,8 @@ def test_check_reads_ranges_until_moov() -> None:
     store = _RangedStore({PATH: mp4, "padded.mp4": _padded(mp4, 200_000)})
     ref = Mp4Ref({"path": PATH, "shape": [30, 16, 16, 3], "dtype": "uint8"}, store)
     ref.check()
-    assert store.ranges == [(0, 65536)]  # the codec's moov is in the first 64 KiB
+    # the codec's moov is in the first 64 KiB; no read asks past the end
+    assert store.ranges == [(0, len(mp4))]
     assert ref.read_head(10) == mp4[:10]
 
     store.ranges.clear()
@@ -473,6 +475,53 @@ def test_check_reads_ranges_until_moov() -> None:
                  MemoryBackend({"c.mp4": mp4[:200]}))  # fmt: skip
     with pytest.raises(Mp4IncompleteError):
         cut.check()
+
+
+def test_check_reads_no_more_than_the_file() -> None:
+    """Boxes that claim to run past the end of the file are not read for."""
+    from dj_mp4_codecs import Mp4IncompleteError  # noqa: PLC0415
+
+    ftyp = struct.pack(">I4s4sI4s", 20, b"ftyp", b"isom", 0, b"avc1")
+    huge_moov = struct.pack(">I4sQ", 1, b"moov", 1 << 62) + bytes(100_000)
+    padding = struct.pack(">I4s", 1024, b"free") + bytes(1016)
+    huge, padded = ftyp + huge_moov, ftyp + padding * 4096
+    store = _RangedStore({"huge.mp4": huge, "padded.mp4": padded})
+    ref = Mp4Ref({"path": "huge.mp4", "shape": [1, 2, 2], "dtype": "uint8"}, store)
+    with pytest.raises(Mp4IncompleteError, match=f"ends at {len(huge)} bytes"):
+        ref.check()
+    assert store.ranges == [(0, 65536)]
+
+    store.ranges.clear()
+    ref = Mp4Ref({"path": "padded.mp4", "shape": [1, 2, 2], "dtype": "uint8"}, store)
+    with pytest.raises(Mp4IncompleteError):
+        ref.check()
+    assert max(end for _, end in store.ranges) <= len(padded)
+    assert ref.read_head(1 << 62) == padded
+    assert store.ranges[-1] == (0, len(padded))
+
+
+def test_missing_file_raises_missing_external_file() -> None:
+    from datajoint.errors import MissingExternalFile  # noqa: PLC0415
+
+    class Gone(MemoryBackend):
+        def open(self, path: str, mode: str) -> io.BytesIO:
+            del mode
+            raise FileNotFoundError(path)
+
+        def size(self, path: str) -> int:
+            raise FileNotFoundError(path)
+
+    old = {"path": PATH, "shape": [1, 2, 2], "dtype": "uint8", "rate": "30"}
+    ref = Mp4Ref(old, Gone())
+    for read in (
+        lambda: ref.file_size,
+        ref.open,
+        ref.read_head,
+        ref.check,
+        lambda: ref[0],
+    ):
+        with pytest.raises(MissingExternalFile, match=PATH):
+            read()
 
 
 def test_check_gives_up_after_bounded_reads() -> None:
