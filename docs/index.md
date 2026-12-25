@@ -332,12 +332,12 @@ Fetch returns an `Mp4Ref`:
 | `ref.load()`, `np.asarray(ref)`        | every frame, cached on the reference                           |
 
 **Fetching many rows.** `fetch1()` and `to_dicts()` (and `fetch(as_dict=True)`)
-return one `Mp4Ref` per row and decode nothing. `to_arrays()` and `fetch()`,
-with or without naming the column, put the column's values into a NumPy array,
-and NumPy reads each `Mp4Ref`, as it reads any `NpyRef`, as an array: every
-video is downloaded and decoded. `fetch("movie")` and `to_arrays("movie")` then
-stack videos of one shape into one (rows, frames, height, width[, 3]) array. Use
-`to_dicts()` to keep the references lazy.
+return one `Mp4Ref` per row and decode nothing. With DataJoint 2.3,
+`to_arrays()` and `fetch()`, with or without naming the column, put the column's
+values into a NumPy array, and NumPy reads each `Mp4Ref`, as it reads any
+`NpyRef`, as an array: every video is downloaded and decoded. `fetch("movie")`
+and `to_arrays("movie")` then stack videos of one shape into one (rows, frames,
+height, width[, 3]) array. Use `to_dicts()` to keep the references lazy.
 
 Grayscale videos are returned as (frames, height, width) from the luma plane,
 RGB and remuxed videos as (frames, height, width, 3). Values are `uint8`.
@@ -450,18 +450,22 @@ greatest values. It is pure NumPy. `ref.compare(original)` decodes the stored
 video and returns `quality(original, decoded)`; it does not keep the decoded
 frames on the reference (unless `ref.load()` already has), so to compare and
 also use the frames, pass `return_frames=True`, which returns
-`(quality, decoded)` without decoding twice. Store frames whose every value must
-come back within a bound, or exactly, with `<npy@>` instead.
+`(quality, decoded)` without decoding twice. After `ref.load()`, `decoded` is
+the reference's own decoded frames, as `frames()` and `load()` return them, not
+a copy: writing into it changes what the reference returns later. Store frames
+whose every value must come back within a bound, or exactly, with `<npy@>`
+instead.
 
 The encoder writes no B-frames: every frame between keyframes is a P-frame,
 which the tests check from the decoded picture types. It gives keyframes the
 quantizer of the frames after them (x264 `ipratio=1.0`; the default, 1.4, gives
 keyframes a finer quantizer than the frames that follow). This removes the
-quality bonus keyframes otherwise get. It does not make every frame equally
-good: how much frame PSNR varies within a video depends on its content, and much
-of that variation has nothing to do with keyframes. Nor is it better quality at
-the same size: at the same `crf` it is a slightly different point on the same
-rate-quality curve, with slightly smaller files and a slightly lower mean PSNR.
+quantizer bonus x264 gives keyframes by default; keyframes can still score
+somewhat higher, as rate control still favours them on some content. It does not
+make every frame equally good: how much frame PSNR varies within a video depends
+on its content, and much of that variation is not due to keyframes. Nor is it
+better quality at the same size: at the same `crf` it is a slightly different
+rate-quality point, with slightly smaller files and a slightly lower mean PSNR.
 
 On recorded videos, compared with `ipratio` 1.4 at the same `crf`, `ipratio` 1.0
 narrowed the spread of frame PSNR within each video (max − min) by about 1.6 to
