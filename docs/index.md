@@ -171,6 +171,10 @@ A source can be remuxed when it is an MP4 or MOV file whose one video stream is
 H.264, 4:2:0 at 8 bits per sample (`yuv420p`, or `yuvj420p`, the same layout
 tagged full range), with an even height and width, that starts with a keyframe.
 Its profile, color tags, keyframe positions, and B-frames are kept as they are.
+The picture format must not change partway: every sequence parameter set in the
+stream's packets must give the size, chroma format, and bit depth of the one in
+the file's `avcC` box, as a file joined from parts encoded at different sizes
+would not. An attached picture (cover art) does not count as a video stream.
 
 | field          | meaning                                                                                                           |
 | -------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -184,26 +188,35 @@ Its profile, color tags, keyframe positions, and B-frames are kept as they are.
 spaced, and the rate is exactly one frame per spacing: 1001 ticks of a 30000 Hz
 clock is stored as 30000/1001, never as 29.97. A source whose timestamps are not
 evenly spaced (a variable frame rate) is refused, since one rate would not
-describe it. With `fps=`, the frames are kept in display order and given that
-constant rate; their coded bytes are unchanged. The timestamps of the stored
-file are rewritten in either case: frame `i` is shown at `i / fps`.
+describe it. One exception: a container with a coarse time base rounds each
+timestamp to a tick, so 30000/1001 fps in milliseconds (as in every Matroska
+file) gives intervals of 33 and 34 ms. When every timestamp is less than one
+tick from where an integer rate, or an NTSC rate `n × 1000/1001`, would place
+it, and a frame lasts at least 8 ticks, that rate is taken (the one nearest the
+mean rate, if several fit). With `fps=`, the frames are kept in display order
+and given that constant rate; their coded bytes are unchanged, and the metadata
+records `retimed: true` unless the source's timestamps already give that rate.
+The timestamps of the stored file are rewritten in either case: frame `i` is
+shown at `i / fps`.
 
 **Other streams.** The stored file holds one video track and nothing else. A
-source with audio, data (such as timecode), or subtitle streams is refused,
-unless `drop_streams=True`, which leaves them out.
+source with audio, data (such as timecode), or subtitle streams, or an attached
+picture, is refused, unless `drop_streams=True`, which leaves them out.
 
 **Transcoding.** A source that cannot be remuxed (another codec, such as HEVC; a
 pixel format other than 4:2:0 at 8 bits; a container other than MP4 or MOV; an
-edit list that hides frames) is refused with a message suggesting
-`transcode=True`. With it, the source is decoded, converted to RGB, and encoded
-with the codec's own settings (`crf`, `gop`, High profile, no B-frames), as a
-`Video` would be. Decoded frames are then close to the source's, not equal to
-them. `transcode=True` always re-encodes, also a source that could be remuxed.
-It does not change the size: an odd height or width is refused even then.
+edit list that hides frames; a picture size or format that changes partway) is
+refused with a message suggesting `transcode=True`. With it, the source is
+decoded, converted to RGB, and encoded with the codec's own settings (`crf`,
+`gop`, High profile, no B-frames), as a `Video` would be. Decoded frames are
+then close to the source's, not equal to them. `transcode=True` always
+re-encodes, also a source that could be remuxed. It does not change the size: an
+odd height or width is refused even then.
 
 The stored metadata records which of these happened (`provenance`: `"encode"`,
-`"remux"`, or `"transcode"`) and whether the stored file holds the inserted
-value without loss (`lossless`: true only for a remux).
+`"remux"`, or `"transcode"`), whether the stored coded frames are the inserted
+ones (`lossless`: true only for a remux), and whether `fps=` replaced the
+source's timing (`retimed`).
 
 #### Refused values
 
@@ -220,12 +233,14 @@ The codec raises `DataJointError`, and stores nothing, for:
   matches to within one part in a million
 - `crf` or `gop` out of range, or given to a `VideoFile` without
   `transcode=True`
-- a `poster` that is not `True`, `False`, `None`, or the index of a frame
+- a `poster` that is not `True`, `False`, `None`, or the index of a frame; for a
+  `VideoFile`, an index out of range is refused once the source's frames are
+  counted, before any remuxing or transcoding
 - a `VideoFile` whose source is not a file or bytes, does not open as a video,
   or has no video stream or more than one
 - unless `transcode=True`: a `VideoFile` that is not H.264, not 4:2:0 at 8 bits,
-  not MP4 or MOV, does not start with a keyframe, or has frames that its edit
-  list hides
+  not MP4 or MOV, does not start with a keyframe, has frames that its edit list
+  hides, or changes its picture size, chroma format, or bit depth partway
 - a `VideoFile` with other streams, unless `drop_streams=True`
 - a `VideoFile` with frames without timestamps or with repeated timestamps, or,
   without `fps`, with timestamps that are not evenly spaced
@@ -268,7 +283,8 @@ Fetch returns an `Mp4Ref`:
 | `ref.fps`, `ref.gop`            | the frame rate as a `Fraction`, and the keyframe interval     |
 | `ref.crf`                       | the x264 constant rate factor, or `None` for a remuxed video  |
 | `ref.provenance`                | `"encode"`, `"remux"`, or `"transcode"`                       |
-| `ref.lossless`                  | whether the file holds the inserted value without loss        |
+| `ref.lossless`                  | whether the stored coded frames are the inserted ones         |
+| `ref.retimed`                   | whether `fps=` replaced the source's timing                   |
 | `ref.poster_path`               | the poster's store path, or `None`                            |
 | `ref.poster()`                  | the poster image, downloaded and decoded                      |
 | `ref[i]`, `ref.frame(i)`        | one frame                                                     |
@@ -303,6 +319,7 @@ The database column holds JSON:
   "crf": 18,
   "provenance": "encode",
   "lossless": false,
+  "retimed": false,
   "poster": "my_schema/recording/recording_id=1/movie_x8f2a1.png",
   "poster_frame": 0
 }
@@ -316,11 +333,13 @@ The database column holds JSON:
 | `gop`                    | the most frames from one keyframe to the next (or to the end)                    |
 | `crf`                    | the x264 constant rate factor; `null` when remuxed                               |
 | `provenance`             | `encode` (a `Video`), `remux` (a `VideoFile`), or `transcode` (`transcode=True`) |
-| `lossless`               | `true` when the file holds the inserted value without loss: only for a remux     |
+| `lossless`               | `true` when the coded frames are the inserted ones, so frames decode identically |
+| `retimed`                | `true` when `fps=` gave a rate other than the one the source's timestamps give   |
 | `poster`, `poster_frame` | the poster's path and the frame it shows; absent without a poster                |
 
-Metadata written by earlier versions lacks `provenance`, `lossless`, and
-`poster`; `Mp4Ref` reads it as an encoded video without a poster.
+Metadata written by earlier versions lacks `provenance`, `lossless`, `retimed`,
+and `poster`; `Mp4Ref` reads it as an encoded video, not retimed, without a
+poster.
 
 ## Checking files: `check_mp4`
 
@@ -331,9 +350,11 @@ check_mp4(head)  # bytes: the file, or its first bytes
 ```
 
 `check_mp4(head)` checks invariants 1 to 7 below from the leading bytes of a
-file, all but what lies after `moov` (that there is one `mdat`). It returns
-`None` when they hold, and raises `Mp4FormatError` naming the first one that
-does not, as in `not a strict <mp4> file: fast start: mdat comes before moov`.
+file, as far as they can be seen up to the end of `moov`: of invariant 2, that
+`ftyp`, padding, and `moov` come first, not that there is exactly one `mdat`
+after it, nor the edit list. It returns `None` when they hold, and raises
+`Mp4FormatError` naming the first one that does not, as in
+`not a strict <mp4> file: fast start: mdat comes before moov`.
 
 `head` may be a prefix of the file, as long as it reaches the end of the `moov`
 box: a few kilobytes plus about 12 bytes per frame for the codec's files. When
@@ -363,7 +384,8 @@ it on every file before uploading it.
 Every file the codec writes satisfies these invariants. Each can be checked from
 the file's bytes with an ISO base media file format (MP4) box reader; the tests
 in `tests/test_format.py` and `tests/test_check.py` do exactly that, and
-`check_mp4` checks invariants 1 to 7.
+`check_mp4` checks invariants 1 to 7, but of invariant 2 only the part up to the
+end of `moov`.
 
 1. **File type first.** The file starts with an `ftyp` box (bytes 4 to 8 are
    `ftyp`) with major brand `isom` and compatible brands including `avc1`.
@@ -383,7 +405,9 @@ in `tests/test_format.py` and `tests/test_check.py` do exactly that, and
    (`chroma_format_idc` 1) and 8 bits per luma and chroma sample: the pixel
    format is `yuv420p` (`yuvj420p` for a remuxed full-range source).
 6. **Even height and width.** The picture size the SPS gives (after cropping) is
-   the sample entry's, and both are even.
+   the sample entry's, and both are even. Any SPS repeated in the stream's
+   packets gives the same size, 4:2:0, and 8 bits (the codec checks this when it
+   remuxes a file; `check_mp4` does not read the packets).
 7. **Constant frame rate.** The `stts` box has exactly one entry: every frame
    lasts the same time, `1 / fps`.
 

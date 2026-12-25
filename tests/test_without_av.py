@@ -6,7 +6,7 @@ import importlib.metadata
 import subprocess
 import sys
 import textwrap
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -14,6 +14,9 @@ import pytest
 from dj_mp4_codecs import Mp4Codec, Mp4Ref, Video, VideoFile, check_mp4, encode_mp4
 
 from .media import MemoryBackend, pattern
+
+if TYPE_CHECKING:
+    import io
 
 META = {
     "path": "m.mp4", "store": None, "dtype": "uint8", "shape": [4, 16, 16, 3],
@@ -53,6 +56,33 @@ def test_metadata_without_av() -> None:
 def test_av_needed_says_how_to_install(action: Any) -> None:
     with pytest.raises(ImportError, match=r"pip install 'dj-mp4-codecs\[av\]'"):
         action()
+
+
+class _NoReads(MemoryBackend):
+    """A backend that fails any read."""
+
+    def get_buffer(self, path: str) -> bytes:
+        msg = f"downloaded {path} though decoding cannot start"
+        raise AssertionError(msg)
+
+    def open(self, path: str, _mode: str) -> io.BytesIO:
+        msg = f"opened {path} though decoding cannot start"
+        raise AssertionError(msg)
+
+
+@pytest.mark.usefixtures("no_av")
+@pytest.mark.parametrize(
+    "action",
+    [
+        lambda ref: ref.frame(0),
+        lambda ref: ref[1:3],
+        lambda ref: ref.load(),
+    ],
+    ids=["frame", "slice", "load"],
+)
+def test_reads_without_av_download_nothing(action: Any) -> None:
+    with pytest.raises(ImportError, match="dj-mp4-codecs"):
+        action(Mp4Ref(META, _NoReads()))
 
 
 @pytest.mark.usefixtures("no_av")

@@ -85,6 +85,7 @@ def test_metadata(store: MemoryBackend) -> None:
         "crf": 20,
         "provenance": "encode",
         "lossless": False,
+        "retimed": False,
     }
     ref = _fetch(stored)
     assert ref.fps == Fraction(30000, 1001)
@@ -97,6 +98,7 @@ def test_remux_metadata(store: MemoryBackend) -> None:
     stored = _insert(VideoFile(source))
     assert stored["provenance"] == "remux"
     assert stored["lossless"] is True
+    assert stored["retimed"] is False
     assert stored["crf"] is None
     assert stored["gop"] == 15
     assert stored["rate"] == "30000/1001"
@@ -127,6 +129,7 @@ def test_metadata_of_earlier_versions() -> None:
     assert ref.lossless is False
     assert ref.poster_path is None
     assert ref.poster_frame is None
+    assert ref.retimed is False
     assert ref.fps == 30
     assert (ref.gop, ref.crf) == (30, 18)
     assert Mp4Codec().referenced_paths(old) == [(PATH, None)]
@@ -258,6 +261,48 @@ def test_poster_refusals(store: MemoryBackend, poster: Any) -> None:
         _insert(Video(pattern(12, 16, 16), fps=30, poster=poster))
     with pytest.raises(dj.DataJointError, match="poster"):
         _insert(VideoFile(movie(12), poster=poster))
+    assert not store.files
+
+
+@pytest.mark.parametrize(
+    ("value", "retimed"),
+    [
+        (VideoFile(movie(5, pts=[0, 1, 2, 4, 5]), fps=30), True),
+        (VideoFile(movie(12), fps=25), True),
+        (VideoFile(movie(12), fps=30), False),
+        (VideoFile(movie(12, rate=Fraction(30000, 1001), timescale=1000)), False),
+        (VideoFile(movie(12, codec="mpeg4"), transcode=True, fps=25), True),
+    ],
+    ids=["variable", "other rate", "same rate", "milliseconds", "transcode"],
+)
+def test_retimed_metadata(
+    store: MemoryBackend, value: VideoFile, retimed: bool
+) -> None:
+    stored = _insert(value)
+    assert stored["retimed"] is retimed
+    assert _fetch(stored).retimed is retimed
+    assert stored["lossless"] is (stored["provenance"] == "remux")
+    assert list(store.files) == [PATH]
+
+
+@pytest.mark.parametrize("transcode", [False, True])
+def test_poster_out_of_range_refused_before_writing(
+    store: MemoryBackend, monkeypatch: pytest.MonkeyPatch, transcode: bool
+) -> None:
+    from dj_mp4_codecs import _write  # noqa: PLC0415
+
+    def unexpected(*_: object) -> None:
+        msg = "wrote the movie before checking the poster"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(_write, "_remux", unexpected)
+    monkeypatch.setattr(_write, "_transcode", unexpected)
+    for poster in (12, -13, 10**6):
+        value = VideoFile(movie(12), poster=poster, transcode=transcode)
+        with pytest.raises(dj.DataJointError, match="out of range for 12 frames"):
+            _insert(value)
+        with pytest.raises(dj.DataJointError, match="out of range for 12 frames"):
+            encode_mp4(value)
     assert not store.files
 
 

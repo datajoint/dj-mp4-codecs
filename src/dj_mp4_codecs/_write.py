@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import itertools
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from datajoint import DataJointError
 
-from ._format import Mp4FormatError, Mp4IncompleteError, check_mp4
+from ._format import Mp4FormatError, Mp4IncompleteError, _parse_sps, check_mp4
 from ._values import (
     _REMUX_PIX_FMTS,
     _X264_PARAMS,
@@ -34,6 +35,7 @@ from ._values import (
     _check_value,
     _check_video,
     _frame_rate,
+    _poster_index,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +56,7 @@ class _Written:
     provenance: str
     profile: str
     pix_fmt: str
+    retimed: bool = False
 
 
 def _write(value: Video | VideoFile, path: Path) -> _Written:
@@ -176,6 +179,10 @@ def encode_mp4(value: Video | VideoFile) -> bytes:
     before ``mdat``, so that browsers start playing before the whole file has
     arrived. Encoding is lossy; remuxing is not.
 
+    The file is the movie alone: a ``poster`` is checked to be in range but
+    not written, since a poster is a separate PNG file that only the codec
+    stores.
+
     Returns
     -------
     bytes
@@ -201,7 +208,9 @@ def encode_mp4(value: Video | VideoFile) -> bytes:
 class _Probe:
     """The video stream of a source file, as remuxing needs it."""
 
+    index: int  # the video stream's index in the source
     rate: Fraction
+    retimed: bool  # whether `rate` is not the rate of the source's timestamps
     ranks: list[int]  # display index of each packet, in decode order
     keyframes: list[int]  # display indices of the keyframes
     width: int
@@ -229,14 +238,21 @@ def _probe(av: ModuleType, value: VideoFile) -> _Probe:
         msg = f"<mp4> cannot read the video file: {error}"
         raise DataJointError(msg) from error
     with container:
-        videos = list(container.streams.video)
+        # an attached picture (cover art) is a still image, not a video
+        videos = [s for s in container.streams.video if not _attached_picture(av, s)]
         if len(videos) != 1:
             msg = (
                 f"<mp4> needs a file with one video stream, got {len(videos)}; "
                 "extract the one to store first"
             )
             raise DataJointError(msg)
-        others = sorted({s.type for s in container.streams if s.type != "video"})
+        others = sorted(
+            {
+                "attached picture" if s.type == "video" else s.type
+                for s in container.streams
+                if s.index != videos[0].index
+            }
+        )
         if others and not value.drop_streams:
             msg = (
                 f"<mp4> stores one video track and nothing else; the file also "
@@ -245,6 +261,7 @@ def _probe(av: ModuleType, value: VideoFile) -> _Probe:
             )
             raise DataJointError(msg)
         stream = videos[0]
+        index = stream.index
         context = stream.codec_context
         width, height = context.width, context.height
         pix_fmt = context.pix_fmt or "unknown"
@@ -270,6 +287,7 @@ def _probe(av: ModuleType, value: VideoFile) -> _Probe:
             )
             raise DataJointError(msg)
         time_base = stream.time_base
+        extradata = bytes(context.extradata or b"")
         pts: list[int] = []
         keys: list[bool] = []
         durations: list[int] = []
@@ -284,6 +302,8 @@ def _probe(av: ModuleType, value: VideoFile) -> _Probe:
             keys.append(packet.is_keyframe)
             durations.append(packet.duration or 0)
             discard = discard or packet.is_discard
+            if not value.transcode:
+                _check_in_band(packet, extradata, (width, height), hint)
         profile = (context.profile or "unknown").lower()
     if not pts:
         msg = "<mp4> the video file holds no frames"
@@ -305,20 +325,98 @@ def _probe(av: ModuleType, value: VideoFile) -> _Probe:
     rank = {p: i for i, p in enumerate(order)}
     ranks = [rank[p] for p in pts]
     keyframes = sorted(rank[p] for p, key in zip(pts, keys, strict=True) if key)
-    if value.fps is not None:
-        rate = _frame_rate(value.fps)
+    if value.fps is None:
+        rate, retimed = _source_rate(order, durations, Fraction(time_base)), False
     else:
-        rate = _source_rate(order, durations, Fraction(time_base))
-    return _Probe(rate, ranks, keyframes, width, height, profile, pix_fmt)
+        rate = _frame_rate(value.fps)
+        try:
+            retimed = rate != _source_rate(order, durations, Fraction(time_base))
+        except DataJointError:  # no rate of its own
+            retimed = True
+    if value.poster is not None:  # before the slow part, not after
+        _poster_index(value.poster, len(pts))
+    return _Probe(
+        index=index,
+        rate=rate,
+        retimed=retimed,
+        ranks=ranks,
+        keyframes=keyframes,
+        width=width,
+        height=height,
+        profile=profile,
+        pix_fmt=pix_fmt,
+    )
+
+
+def _attached_picture(av: ModuleType, stream: Any) -> bool:
+    """Whether ``stream`` is an attached picture, such as cover art."""
+    flag = av.stream.Disposition.attached_pic
+    return bool(stream.disposition & flag)
+
+
+def _nal_length_size(extradata: bytes) -> int:
+    """The bytes before each NAL unit in a packet, from the ``avcC`` record."""
+    return (extradata[4] & 3) + 1 if len(extradata) > 4 and extradata[0] == 1 else 4
+
+
+def _check_in_band(
+    packet: Any, extradata: bytes, size: tuple[int, int], hint: str
+) -> None:
+    """
+    Refuse a packet that changes the stream's picture format.
+
+    The stored file has one sample entry, from the source's ``avcC``, and its
+    metadata the size that gives. A sequence parameter set (SPS) in the
+    packets, or new decoder configuration in the packet's side data, can
+    change size, chroma format, or bit depth partway, as a file joined from
+    differently encoded parts does; such a file is refused.
+    """
+    has_sidedata = getattr(packet, "has_sidedata", None)  # PyAV 15 and later
+    if has_sidedata is not None and has_sidedata("new_extradata"):
+        new = bytes(packet.get_sidedata("new_extradata"))
+        if new and new != extradata:
+            msg = f"<mp4> the video changes its decoder configuration partway{hint}"
+            raise DataJointError(msg)
+    data = bytes(packet)
+    length = _nal_length_size(extradata)
+    pos = 0
+    while pos + length < len(data):
+        end = pos + length + int.from_bytes(data[pos : pos + length], "big")
+        pos += length
+        if end > len(data):
+            return  # not length-prefixed NAL units; the decoder will say more
+        if end > pos and data[pos] & 0x1F == 7:  # a sequence parameter set
+            try:
+                sps = _parse_sps(data[pos:end])
+            except Mp4FormatError as error:
+                msg = f"<mp4> a sequence parameter set in the video: {error}{hint}"
+                raise DataJointError(msg) from error
+            if sps != size:
+                msg = (
+                    f"<mp4> the video changes size partway, from {size[1]} x "
+                    f"{size[0]} to {sps[1]} x {sps[0]} (height x width){hint}"
+                )
+                raise DataJointError(msg)
+        pos = end
 
 
 def _source_rate(
     order: list[int], durations: list[int], time_base: Fraction
 ) -> Fraction:
-    """The exact frame rate of evenly spaced timestamps, or raise."""
+    """
+    The exact frame rate of evenly spaced timestamps, or raise.
+
+    Timestamps rounded to a coarse time base, as Matroska's milliseconds are,
+    are not evenly spaced; :func:`_rounded_rate` finds the rate they were
+    rounded from.
+    """
     steps = {b - a for a, b in itertools.pairwise(order)}
     if not steps:  # one frame: its duration says the rate
         steps = {durations[0]} if durations[0] > 0 else set()
+    if len(steps) > 1:
+        rounded = _rounded_rate(order, time_base)
+        if rounded is not None:
+            return rounded
     if len(steps) != 1:
         detail = (
             "a single frame without a duration"
@@ -339,6 +437,47 @@ def _source_rate(
         )
         raise DataJointError(msg)
     return rate
+
+
+# A frame lasts at least this many ticks for its timestamp's rounding to the
+# tick to tell apart from a variable frame rate.
+_MIN_TICKS_PER_FRAME = 8
+
+
+def _rounded_rate(order: list[int], time_base: Fraction) -> Fraction | None:
+    """
+    The standard frame rate that timestamps were rounded from, or None.
+
+    A container with a coarse time base rounds each timestamp to a tick: at
+    29.97 fps, millisecond timestamps are 33 and 34 ms apart. This returns
+    an integer rate, or an NTSC rate ``n * 1000/1001`` such as 30000/1001,
+    for which every timestamp is less than one tick from ``first + i / rate``,
+    when a frame lasts at least ``_MIN_TICKS_PER_FRAME`` ticks. Of several
+    such rates, it returns the one nearest the mean rate.
+    """
+    count = len(order)
+    span = order[-1] - order[0]
+    if count < 3 or span < _MIN_TICKS_PER_FRAME * (count - 1):
+        return None
+    # The frame interval, in ticks, lies in (low, high): |d_i - i * P| < 1.
+    offsets = list(enumerate(t - order[0] for t in order))[1:]
+    low = max(Fraction(d - 1, i) for i, d in offsets)
+    high = min(Fraction(d + 1, i) for i, d in offsets)
+    if low >= high:
+        return None
+    slowest, fastest = 1 / (high * time_base), 1 / (low * time_base)
+    candidates = [
+        n * scale
+        for scale in (Fraction(1), Fraction(1000, 1001))
+        for n in range(
+            math.floor(slowest / scale) + 1,
+            min(math.ceil(fastest / scale), MAX_FPS + 2),
+        )
+    ]
+    if not candidates:
+        return None
+    mean = (count - 1) / (span * time_base)
+    return min(candidates, key=lambda rate: (abs(rate - mean), rate.denominator))
 
 
 def _write_file(av: ModuleType, value: VideoFile, path: Path) -> _Written:
@@ -363,7 +502,7 @@ def _remux(av: ModuleType, value: VideoFile, probe: _Probe, path: Path) -> _Writ
             str(path), "w", format="mp4", options={"movflags": "+faststart"}
         ) as out,
     ):
-        stream = source.streams.video[0]
+        stream = source.streams[probe.index]
         target = out.add_stream_from_template(stream)
         target.time_base = time_base
         index = 0
@@ -390,6 +529,7 @@ def _remux(av: ModuleType, value: VideoFile, probe: _Probe, path: Path) -> _Writ
         provenance=REMUX,
         profile=probe.profile,
         pix_fmt=probe.pix_fmt,
+        retimed=probe.retimed,
     )
 
 
@@ -406,7 +546,7 @@ def _transcode(av: ModuleType, value: VideoFile, probe: _Probe, path: Path) -> _
 
     def images() -> Iterator[npt.NDArray[np.uint8]]:
         with _open_source(av, value.source) as source:
-            for frame in source.decode(source.streams.video[0]):
+            for frame in source.decode(source.streams[probe.index]):
                 image: npt.NDArray[np.uint8] = frame.to_ndarray(format="rgb24")
                 if image.shape[:2] != (probe.height, probe.width):
                     msg = "<mp4> the video changes size between frames"
@@ -434,4 +574,5 @@ def _transcode(av: ModuleType, value: VideoFile, probe: _Probe, path: Path) -> _
         provenance=TRANSCODE,
         profile=PROFILE,
         pix_fmt=PIX_FMT,
+        retimed=probe.retimed,
     )

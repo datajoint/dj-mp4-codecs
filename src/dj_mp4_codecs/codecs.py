@@ -20,6 +20,7 @@ from ._values import (
     REMUX,
     Video,
     VideoFile,
+    _av,
     _check_value,
     _frame_rate,
     _poster_index,
@@ -73,8 +74,23 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
 
     @property
     def lossless(self) -> bool:
-        """Whether the stored file holds the inserted value without loss (a remux)."""
+        """
+        Whether the stored coded frames are the inserted ones (a remux).
+
+        A lossless video decodes to exactly the frames its source decodes to.
+        Its timing may still differ from the source's: see :attr:`retimed`.
+        """
         return bool(self._meta.get("lossless", self.provenance == REMUX))
+
+    @property
+    def retimed(self) -> bool:
+        """
+        Whether ``VideoFile(..., fps=...)`` replaced the source's timing.
+
+        True when the stored frame rate is not one the source's timestamps
+        give, so the source's own timing is not kept.
+        """
+        return bool(self._meta.get("retimed", False))
 
     @property
     def poster_path(self) -> str | None:
@@ -113,6 +129,7 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
         return cast("npt.NDArray[np.uint8] | None", self._cached)
 
     def _read(self, start: int, stop: int) -> npt.NDArray[np.uint8]:
+        _av()  # before any download
         gray = len(self.shape) == 3
         opener = getattr(self._backend, "open", None)
         if opener is None:
@@ -261,8 +278,8 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
         - Path: ``{schema_prefix}/{schema}/{table}/{pk}/{attribute}_{token}.mp4``,
           and the poster, if any, at the same path with ``.png``
         - Database column: JSON with ``{path, store, dtype, shape, fps, rate,
-          codec, profile, pix_fmt, gop, crf, provenance, lossless}``, and
-          ``{poster, poster_frame}`` with a poster
+          codec, profile, pix_fmt, gop, crf, provenance, lossless, retimed}``,
+          and ``{poster, poster_frame}`` with a poster
 
     Deletion: Requires garbage collection via ``dj.gc.GarbageCollector``, which
     finds the movie and its poster through :meth:`referenced_paths`.
@@ -301,7 +318,7 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
         -------
         dict
             JSON metadata: ``{path, store, dtype, shape, fps, rate, codec,
-            profile, pix_fmt, gop, crf, provenance, lossless}``, and
+            profile, pix_fmt, gop, crf, provenance, lossless, retimed}``, and
             ``{poster, poster_frame}`` with a poster.
         """
         _check_value(value)
@@ -338,6 +355,7 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
             "crf": written.crf,
             "provenance": written.provenance,
             "lossless": written.provenance == REMUX,
+            "retimed": written.retimed,
         }
         if png is not None:
             poster_path = _poster_path(path)

@@ -134,7 +134,9 @@ def check_mp4(head: bytes | bytearray | memoryview) -> None:
       (after cropping), agree, are not zero, and are even;
     - the ``stts`` box has one entry: a constant frame rate.
 
-    It does not decode frames, and does not look past ``moov``.
+    It does not decode frames, and does not look past ``moov``: it cannot
+    tell that there is exactly one ``mdat``, and it does not read the edit
+    list (``edts``) or the parameter sets repeated in the packets.
 
     Parameters
     ----------

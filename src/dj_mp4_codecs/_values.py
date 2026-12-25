@@ -113,8 +113,9 @@ class VideoFile:
     or re-encoding them, so the stored video decodes to exactly the frames the
     source decodes to. The source must hold one H.264 video stream, 4:2:0 with
     8 bits per sample (``yuv420p`` or ``yuvj420p``), with an even height and
-    width and a constant frame rate; anything else is refused unless
-    ``transcode=True``.
+    width that do not change partway, and a constant frame rate; anything
+    else is refused unless ``transcode=True``. An attached picture (cover art)
+    is not counted as a video stream; it is dropped with ``drop_streams``.
 
     Parameters
     ----------
@@ -122,9 +123,12 @@ class VideoFile:
         The path of the file, or its contents.
     fps : int, float, or fractions.Fraction, optional
         The frame rate. By default it is read exactly from the source's
-        timestamps, which must then be evenly spaced. When given, the frames
-        are kept in display order and retimed to this rate; the coded frames
-        are unchanged.
+        timestamps, which must then be evenly spaced, or rounded to the
+        container's time base from an integer or NTSC rate (such as 30000/1001
+        in milliseconds), each less than one tick from its place. When given,
+        the frames are kept in display order and retimed to this rate; the
+        coded frames are unchanged, and the stored metadata says ``retimed``
+        if the rate is not the source's.
     transcode : bool
         Decode the source and re-encode its frames with the codec's own
         settings (``crf``, ``gop``, as for :class:`Video`) instead of copying
@@ -132,12 +136,14 @@ class VideoFile:
         then close to, not equal to, the source's.
     drop_streams : bool
         Store the video stream alone when the source also holds audio, data,
-        or subtitle streams, which are otherwise refused.
+        or subtitle streams, or an attached picture, which are otherwise
+        refused.
     crf, gop : int, optional
         Encoder settings, only with ``transcode=True``; the defaults are those
         of :class:`Video`.
     poster : bool or int, optional
-        As for :class:`Video`.
+        As for :class:`Video`. An index out of range is refused once the
+        source's frames are counted, before it is remuxed or transcoded.
     """
 
     source: str | os.PathLike[str] | bytes

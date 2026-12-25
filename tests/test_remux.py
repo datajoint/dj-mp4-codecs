@@ -13,7 +13,18 @@ import pytest
 
 from dj_mp4_codecs import Mp4Codec, VideoFile, check_mp4, encode_mp4
 
-from .media import decode_all, full_box_table, movie, packets, pattern, psnr, stbl
+from .media import (
+    decode_all,
+    full_box_table,
+    hide_first_frames,
+    joined,
+    movie,
+    packets,
+    pattern,
+    psnr,
+    stbl,
+    with_cover_art,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -86,6 +97,37 @@ def test_variable_rate_refused_unless_retimed() -> None:
     check_mp4(stored)
 
 
+@pytest.mark.parametrize(
+    "rate", [Fraction(30000, 1001), Fraction(30), Fraction(24000, 1001), Fraction(60)]
+)
+def test_rate_from_millisecond_timestamps(rate: Fraction) -> None:
+    # timestamps rounded to milliseconds are 33 and 34 ms apart at 30 fps
+    source = movie(90, rate=rate, timescale=1000)
+    with av.open(io.BytesIO(source)) as container:
+        assert container.streams.video[0].time_base == Fraction(1, 1000)
+    stored = encode_mp4(VideoFile(source))
+    assert _rate(stored) == rate
+    assert packets(stored) == packets(source)
+    assert _rate(encode_mp4(VideoFile(source, transcode=True))) == rate
+
+
+def test_matroska_transcoded_at_its_rate() -> None:
+    # Matroska timestamps are always in milliseconds
+    source = movie(30, fmt="matroska", faststart=False)
+    stored = encode_mp4(VideoFile(source, transcode=True))
+    assert _rate(stored) == 30
+    assert decode_all(stored).shape[0] == 30
+
+
+def test_variable_rate_in_milliseconds_refused() -> None:
+    pts = [0, 33, 67, 100, 150, 183, 217, 250]
+    source = movie(8, pts=pts, time_base=Fraction(1, 1000))
+    with pytest.raises(dj.DataJointError, match="no constant frame rate"):
+        encode_mp4(VideoFile(source))
+    with pytest.raises(dj.DataJointError, match="no constant frame rate"):
+        encode_mp4(VideoFile(source, transcode=True))
+
+
 def test_retime_with_b_frames() -> None:
     source = movie(30, bframes=3, gop=10)
     stored = encode_mp4(VideoFile(source, fps=Fraction(50)))
@@ -121,9 +163,74 @@ def test_refusals(source: bytes, message: str) -> None:
         encode_mp4(VideoFile(source))
 
 
+def test_size_change_partway_refused() -> None:
+    def part(height: int, width: int, first: int) -> bytes:
+        pts = list(range(first, first + 12))
+        return movie(12, height, width, fmt="mpegts", faststart=False, pts=pts)
+
+    same = joined(part(32, 48, 0), part(32, 48, 12))
+    stored = encode_mp4(VideoFile(same))
+    assert packets(stored) == packets(same)
+    assert decode_all(stored).shape == (24, 32, 48, 3)
+    source = joined(part(32, 48, 0), part(64, 96, 12))
+    with pytest.raises(
+        dj.DataJointError,
+        match=r"changes size partway, from 32 x 48 to 64 x 96.*transcode=True",
+    ):
+        encode_mp4(VideoFile(source))
+    with pytest.raises(dj.DataJointError, match="changes size between frames"):
+        encode_mp4(VideoFile(source, transcode=True))
+
+
+def test_new_decoder_configuration_partway_refused() -> None:
+    from dj_mp4_codecs._write import _check_in_band  # noqa: PLC0415
+
+    class Packet:
+        """A packet whose side data replaces the decoder configuration."""
+
+        def has_sidedata(self, kind: str) -> bool:
+            return kind == "new_extradata"
+
+        def get_sidedata(self, _: str) -> bytes:
+            return b"\x01new configuration"
+
+        def __bytes__(self) -> bytes:
+            return b""
+
+    _check_in_band(Packet(), b"\x01new configuration", (48, 32), "")
+    with pytest.raises(dj.DataJointError, match="decoder configuration partway"):
+        _check_in_band(Packet(), b"\x01old configuration", (48, 32), "")
+
+
 def test_odd_size_refused_even_when_transcoding() -> None:
     with pytest.raises(dj.DataJointError, match=r"even height and width, got 32 x 47"):
         encode_mp4(VideoFile(movie(codec="mpeg4", width=47), transcode=True))
+
+
+def test_cover_art_is_not_a_video_stream() -> None:
+    source = with_cover_art(movie())
+    with av.open(io.BytesIO(source)) as container:
+        assert len(container.streams.video) == 2
+    with pytest.raises(
+        dj.DataJointError, match=r"also has attached picture streams.*drop_streams"
+    ):
+        encode_mp4(VideoFile(source))
+    for value in (
+        VideoFile(source, drop_streams=True),
+        VideoFile(source, drop_streams=True, transcode=True),
+    ):
+        stored = encode_mp4(value)
+        check_mp4(stored)
+        assert decode_all(stored).shape == (24, 32, 48, 3)
+    assert packets(encode_mp4(VideoFile(source, drop_streams=True))) == packets(movie())
+
+
+def test_edit_list_hiding_frames_refused() -> None:
+    source = hide_first_frames(movie(24), 2)
+    with pytest.raises(dj.DataJointError, match="edit list hides some of its frames"):
+        encode_mp4(VideoFile(source))
+    stored = encode_mp4(VideoFile(source, transcode=True))
+    assert decode_all(stored).shape[0] == 22
 
 
 def test_drop_streams() -> None:

@@ -172,6 +172,70 @@ def movie(
         return path.read_bytes()
 
 
+def with_cover_art(source: bytes) -> bytes:
+    """An MP4 movie with a PNG attached picture (cover art) added."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "cover.mp4"
+        container: Any
+        with (
+            av.open(io.BytesIO(source), "r") as original,
+            av.open(str(path), "w", format="mp4") as container,
+        ):
+            stream = original.streams.video[0]
+            target = container.add_stream_from_template(stream)
+            picture = container.add_stream("png")
+            picture.width, picture.height, picture.pix_fmt = 16, 16, "rgb24"
+            picture.disposition = av.stream.Disposition.attached_pic
+            for packet in original.demux(stream):
+                if packet.dts is None:
+                    continue
+                packet.stream = target
+                container.mux(packet)
+            image = av.VideoFrame.from_ndarray(pattern(1, 16, 16)[0], format="rgb24")
+            container.mux(picture.encode(image))
+            container.mux(picture.encode())
+        return path.read_bytes()
+
+
+def hide_first_frames(mp4: bytes, count: int) -> bytes:
+    """``mp4`` with its edit list starting ``count`` frames in, hiding them."""
+    at = mp4.index(b"elst") + 4
+    version, entries = struct.unpack(">B3xI", mp4[at : at + 8])
+    assert (version, entries) == (0, 1)
+    (media_time,) = struct.unpack(">i", mp4[at + 12 : at + 16])
+    with av.open(io.BytesIO(mp4)) as container:
+        stream = container.streams.video[0]
+        assert stream.time_base is not None
+        assert stream.average_rate is not None
+        ticks = count / (stream.average_rate * stream.time_base)
+    shifted = struct.pack(">i", media_time + int(ticks))
+    return mp4[: at + 12] + shifted + mp4[at + 16 :]
+
+
+def joined(*parts: bytes) -> bytes:
+    """
+    MPEG-TS movies joined end to end and copied into an MP4 file, as bytes.
+
+    The parts' parameter sets stay in their packets, so a part encoded at
+    another size changes the picture size partway.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "joined.mp4"
+        container: Any
+        with (
+            av.open(io.BytesIO(b"".join(parts)), "r", format="mpegts") as source,
+            av.open(str(path), "w", format="mp4") as container,
+        ):
+            stream = source.streams.video[0]
+            target = container.add_stream_from_template(stream)
+            for packet in source.demux(stream):
+                if packet.dts is None:
+                    continue
+                packet.stream = target
+                container.mux(packet)
+        return path.read_bytes()
+
+
 def decode_all(data: bytes) -> npt.NDArray[np.uint8]:
     """Every frame of the first video stream, in display order, as RGB."""
     container: Any
