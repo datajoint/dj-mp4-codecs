@@ -366,9 +366,10 @@ def _check_in_band(
     metadata the size that gives. A sequence parameter set (SPS) in the
     packets, or new decoder configuration in the packet's side data, can
     change size, chroma format, or bit depth partway, as a file joined from
-    differently encoded parts does; such a file is refused.
+    differently encoded parts does; such a file is refused. PyAV reads packet
+    side data from version 16; on PyAV 15 only the SPS check runs.
     """
-    has_sidedata = getattr(packet, "has_sidedata", None)  # PyAV 15 and later
+    has_sidedata = getattr(packet, "has_sidedata", None)  # PyAV 16 and later
     if has_sidedata is not None and has_sidedata("new_extradata"):
         new = bytes(packet.get_sidedata("new_extradata"))
         if new and new != extradata:
