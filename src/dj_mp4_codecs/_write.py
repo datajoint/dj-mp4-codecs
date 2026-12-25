@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from datajoint import DataJointError
 
-from ._format import Mp4FormatError, Mp4IncompleteError, _parse_sps, check_mp4
+from ._format import Mp4FormatError, _check_leading, _parse_sps
 from ._values import (
     _REMUX_PIX_FMTS,
     _X264_PARAMS,
@@ -86,19 +86,13 @@ def _write(value: Video | VideoFile, path: Path) -> _Written:
 
 def _check_written(path: Path) -> None:
     """Run :func:`check_mp4` on the leading bytes of the file at ``path``."""
-    length = 1 << 16
     with path.open("rb") as file:
-        while True:
+
+        def read(length: int) -> bytes:
             file.seek(0)
-            head = file.read(length)
-            try:
-                check_mp4(head)
-            except Mp4IncompleteError as error:
-                if len(head) < length or error.needed is None:
-                    raise
-                length = max(error.needed, 2 * length)
-            else:
-                return
+            return file.read(length)
+
+        _check_leading(read)
 
 
 def _encode_frames(

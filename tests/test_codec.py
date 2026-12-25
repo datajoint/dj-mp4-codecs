@@ -115,6 +115,25 @@ def test_remux_roundtrip(schema: dj.Schema) -> None:
     assert packets(stored) == packets(source)
 
 
+def test_stored_file(schema: dj.Schema) -> None:
+    """The stored file through the store's own backend: a local folder or S3."""
+    recording = _table(schema)
+    recording.insert1({"id": 1, "movie": Video(NUMBERED, fps=30, gop=6)})
+    ref = (recording & {"id": 1}).fetch1("movie")
+    data = ref._backend.get_buffer(ref.path)
+    assert ref.file_size == len(data) == ref._backend.size(ref.path)
+    assert ref.read_head(1000) == data[:1000]
+    assert ref.read_head(len(data) + 10) == data
+    with ref.open() as file:
+        file.seek(len(data) - 16)
+        assert file.read() == data[-16:]
+    ref.check()
+    # metadata written before size was recorded
+    old = dict(ref._meta)
+    del old["size"]
+    assert Mp4Ref(old, ref._backend).file_size == len(data)
+
+
 def test_poster_is_collected_with_the_movie(schema: dj.Schema) -> None:
     recording = _table(schema)
     recording.insert1({"id": 1, "movie": Video(NUMBERED, fps=30, poster=5)})

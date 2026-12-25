@@ -286,6 +286,7 @@ class MemoryBackend:
     def __init__(self, files: dict[str, bytes] | None = None) -> None:
         self.files = dict(files or {})
         self.reads = 0
+        self.sizes = 0
 
     def get_buffer(self, path: str) -> bytes:
         self.reads += 1
@@ -295,6 +296,10 @@ class MemoryBackend:
         assert mode == "rb"
         self.reads += 1
         return io.BytesIO(self.files[path])
+
+    def size(self, path: str) -> int:
+        self.sizes += 1
+        return len(self.files[path])
 
     def put_buffer(self, data: bytes, path: str) -> None:
         self.files[path] = bytes(data)

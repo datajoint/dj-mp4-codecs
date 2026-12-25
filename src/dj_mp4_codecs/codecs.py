@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 from fractions import Fraction
@@ -11,7 +12,9 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 from datajoint import DataJointError
 from datajoint.builtin_codecs import NpyRef, SchemaCodec
+from datajoint.errors import MissingExternalFile
 
+from ._format import _check_leading
 from ._png import decode_png, encode_png
 from ._read import read_frames
 from ._values import (
@@ -28,6 +31,8 @@ from ._values import (
 from ._write import _write, _Written, encode_mp4
 
 if TYPE_CHECKING:
+    from typing import BinaryIO
+
     import numpy.typing as npt
 
 __all__ = ["Mp4Codec", "Mp4Ref", "Video", "VideoFile", "encode_mp4", "read_frames"]
@@ -42,10 +47,19 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
     metadata. ``ref[i]`` and ``ref[a:b]`` decode only the frames asked for,
     starting from the nearest keyframe before them; ``load()`` and
     ``numpy.asarray(ref)`` decode them all. Decoding needs PyAV; the metadata
-    does not.
+    does not, nor do :attr:`file_size`, :meth:`read_head`, :meth:`open`, and
+    :meth:`check`, which give the stored file's bytes.
+
+    ``ref.size`` and ``ref.nbytes`` are, as for :class:`NpyRef` and NumPy
+    arrays, the number of decoded values and their bytes; the stored file's
+    length in bytes is :attr:`file_size`.
     """
 
-    __slots__ = ()
+    __slots__ = ("_file_size",)
+
+    def __init__(self, metadata: dict[str, Any], backend: Any) -> None:
+        super().__init__(metadata, backend)
+        self._file_size: int | None = None
 
     @property
     def fps(self) -> Fraction:
@@ -123,6 +137,91 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
             msg = "<mp4> this video was stored without a poster"
             raise DataJointError(msg)
         return decode_png(self._backend.get_buffer(path))
+
+    # The stored file
+
+    @property
+    def file_size(self) -> int:
+        """
+        The length of the stored MP4 file, in bytes.
+
+        From the metadata's ``size``, recorded on insert; for metadata
+        written by earlier versions, which lacks it, the store is asked once
+        and the answer kept on the reference.
+        """
+        size = self._meta.get("size")
+        if size is not None:
+            return int(size)
+        if self._file_size is None:
+            sizer = getattr(self._backend, "size", None)
+            if sizer is not None:
+                self._file_size = int(sizer(self.path))
+            else:
+                self._file_size = len(self._backend.get_buffer(self.path))
+        return self._file_size
+
+    def read_head(self, n: int = 65536) -> bytes:
+        """
+        The first ``n`` bytes of the stored file, or all of it if it is shorter.
+
+        On stores whose file system reads byte ranges, such as S3 and local
+        folders, only those bytes are read. Does not need PyAV.
+        """
+        count: Any = n  # checked at runtime, whatever its annotation
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, (int, np.integer))
+            or count < 0
+        ):
+            msg = f"read_head needs a number of bytes, 0 or more, got {count!r}"
+            raise ValueError(msg)
+        n = int(count)
+        backend = self._backend
+        fs = getattr(backend, "fs", None)
+        full_path = getattr(backend, "_full_path", None)
+        if n == 0:
+            return b""
+        if fs is not None and full_path is not None and hasattr(fs, "cat_file"):
+            where = full_path(self.path)
+            try:
+                return bytes(fs.cat_file(where, start=0, end=n))
+            except FileNotFoundError:
+                msg = f"Missing external file {where}"
+                raise MissingExternalFile(msg) from None
+        with self.open() as file:
+            return bytes(file.read(n))
+
+    def open(self) -> BinaryIO:
+        """
+        Open the stored file for reading, as a binary file object.
+
+        Use it as a context manager: ``with ref.open() as f: ...``. The file
+        is seekable; on remote stores it reads byte ranges as they are needed.
+        Does not need PyAV.
+        """
+        opener = getattr(self._backend, "open", None)
+        if opener is None:
+            return io.BytesIO(self._backend.get_buffer(self.path))
+        return cast("BinaryIO", opener(self.path, "rb"))
+
+    def check(self) -> None:
+        """
+        Check the stored file with :func:`check_mp4`.
+
+        Reads the file's leading bytes, 64 KiB and then up to the end of its
+        ``moov`` box: two reads at most for the files the codec writes. Does
+        not need PyAV.
+
+        Raises
+        ------
+        Mp4FormatError
+            Naming the invariant that the stored file breaks.
+        Mp4IncompleteError
+            If the stored file ends before its ``moov`` box does.
+        """
+        _check_leading(self.read_head)
+
+    # Frames
 
     def _loaded(self) -> npt.NDArray[np.uint8] | None:
         """The frames, if :meth:`load` has decoded them."""
@@ -277,8 +376,9 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
           checks it
         - Path: ``{schema_prefix}/{schema}/{table}/{pk}/{attribute}_{token}.mp4``,
           and the poster, if any, at the same path with ``.png``
-        - Database column: JSON with ``{path, store, dtype, shape, fps, rate,
-          codec, profile, pix_fmt, gop, crf, provenance, lossless, retimed}``,
+        - Database column: JSON with ``{path, store, size, dtype, shape, fps,
+          rate, codec, profile, pix_fmt, gop, crf, provenance, lossless,
+          retimed}``,
           and ``{poster, poster_frame}`` with a poster
 
     Deletion: Requires garbage collection via ``dj.gc.GarbageCollector``, which
@@ -317,7 +417,7 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
         Returns
         -------
         dict
-            JSON metadata: ``{path, store, dtype, shape, fps, rate, codec,
+            JSON metadata: ``{path, store, size, dtype, shape, fps, rate, codec,
             profile, pix_fmt, gop, crf, provenance, lossless, retimed}``, and
             ``{poster, poster_frame}`` with a poster.
         """
@@ -338,12 +438,14 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
                 store_name=store_name,
                 config=config,
             )
+            size = local.stat().st_size
             backend = self._get_backend(store_name, config=config)
             backend.put_file(local, path)
         resolve = getattr(config, "resolve_store_name", None)
         stored = {
             "path": path,
             "store": resolve(store_name) if resolve else store_name,
+            "size": size,
             "dtype": "uint8",
             "shape": list(written.shape),
             "fps": float(written.rate),

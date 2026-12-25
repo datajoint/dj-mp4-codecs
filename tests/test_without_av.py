@@ -6,6 +6,7 @@ import importlib.metadata
 import subprocess
 import sys
 import textwrap
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -24,6 +25,9 @@ META = {
     "pix_fmt": "yuv420p", "gop": 30, "crf": 18, "provenance": "encode",
     "lossless": False, "poster": "m.png", "poster_frame": 0,
 }  # fmt: skip
+
+
+MP4 = encode_mp4(Video(pattern(4, 16, 16), fps=Fraction(30000, 1001)))
 
 
 @pytest.fixture
@@ -83,6 +87,20 @@ class _NoReads(MemoryBackend):
 def test_reads_without_av_download_nothing(action: Any) -> None:
     with pytest.raises(ImportError, match="dj-mp4-codecs"):
         action(Mp4Ref(META, _NoReads()))
+
+
+@pytest.mark.usefixtures("no_av")
+def test_stored_file_without_av() -> None:
+    """The stored file's size, bytes, and format check need no PyAV."""
+    data = MP4
+    backend = MemoryBackend({"m.mp4": data})
+    ref = Mp4Ref({**META, "size": len(data)}, backend)
+    assert ref.file_size == len(data)
+    assert ref.read_head(64) == data[:64]
+    with ref.open() as file:
+        assert file.read() == data
+    ref.check()
+    assert Mp4Ref(META, backend).file_size == len(data)  # from the store
 
 
 @pytest.mark.usefixtures("no_av")

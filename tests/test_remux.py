@@ -343,13 +343,13 @@ def test_transcoded_input_is_close_to_pattern() -> None:
 def test_files_failing_the_format_check_are_not_stored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dj_mp4_codecs import Mp4FormatError, _write  # noqa: PLC0415
+    from dj_mp4_codecs import Mp4FormatError, _format  # noqa: PLC0415
 
     def reject(_: bytes) -> None:
         msg = "not a strict <mp4> file: H.264: the sample entry is 'avc3'"
         raise Mp4FormatError(msg)
 
-    monkeypatch.setattr(_write, "check_mp4", reject)
+    monkeypatch.setattr(_format, "check_mp4", reject)
     with pytest.raises(
         dj.DataJointError, match=r"cannot be stored.*'avc3'; pass transcode=True"
     ):

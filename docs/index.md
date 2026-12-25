@@ -38,6 +38,9 @@ H.264 is stored without re-encoding it, so it loses nothing more.
   the byte ranges needed are read
 - **Poster images**: optionally, one frame is stored as a PNG file next to the
   movie, and garbage collection removes it with the movie
+- **The stored file, without PyAV**: `ref.file_size`, `ref.read_head()`,
+  `ref.open()`, and `ref.check()` give the stored MP4 file's size, bytes, and
+  format check
 - **Strict input**: values the codec cannot write as given are refused with a
   message saying why, never silently converted, when the `Video` or `VideoFile`
   is made
@@ -313,12 +316,35 @@ Fetch returns an `Mp4Ref`:
 | `ref.retimed`                   | whether `fps=` replaced the source's timing                   |
 | `ref.poster_path`               | the poster's store path, or `None`                            |
 | `ref.poster()`                  | the poster image, downloaded and decoded                      |
+| `ref.file_size`                 | the stored MP4 file's length in bytes                         |
+| `ref.read_head(n=65536)`        | the file's first `n` bytes, read as a byte range              |
+| `ref.open()`                    | the stored file, as a seekable binary file object             |
+| `ref.check()`                   | `check_mp4` on the file's leading bytes                       |
 | `ref[i]`, `ref.frame(i)`        | one frame                                                     |
 | `ref[a:b]`, `ref.frames(a, b)`  | frames `a` to `b - 1`, decoded from the keyframe at or before |
 | `ref.load()`, `np.asarray(ref)` | every frame, cached on the reference                          |
 
 Grayscale videos are returned as (frames, height, width) from the luma plane,
 RGB and remuxed videos as (frames, height, width, 3). Values are `uint8`.
+
+**The stored file.** `file_size`, `read_head`, `open`, and `check` do not need
+PyAV. `file_size` comes from the metadata's `size`; for rows written by earlier
+versions, which lack it, the store is asked once and the answer kept on the
+reference. `ref.size` and `ref.nbytes` keep their meaning from `NpyRef` and
+NumPy: the number of decoded values and their bytes. `read_head` reads a byte
+range on stores whose file system can (S3, local folders), so it does not
+download the file. `open()` returns the store's file object, to use as a context
+manager:
+
+```python
+with ref.open() as f:
+    data = f.read()
+```
+
+`check()` reads 64 KiB, and then up to the end of `moov` if that is further
+(eight reads at most), and runs `check_mp4` on it: two reads at most for the
+files the codec writes. It raises `Mp4FormatError`, or `Mp4IncompleteError` for
+a file that ends before `moov` does.
 
 Reads place each decoded frame by its presentation timestamp, so videos with
 B-frames read correctly, and if a seek lands on a keyframe after the first frame
@@ -334,6 +360,7 @@ The database column holds JSON:
 {
   "path": "my_schema/recording/recording_id=1/movie_x8f2a1.mp4",
   "store": "mystore",
+  "size": 1843621,
   "dtype": "uint8",
   "shape": [300, 480, 640],
   "fps": 29.97002997002997,
@@ -353,6 +380,7 @@ The database column holds JSON:
 
 | key                      | meaning                                                                          |
 | ------------------------ | -------------------------------------------------------------------------------- |
+| `size`                   | the stored MP4 file's length in bytes                                            |
 | `rate`                   | the exact frame rate as a fraction                                               |
 | `fps`                    | the same rate as a number, for queries                                           |
 | `profile`, `pix_fmt`     | as in the file: `high`, `yuv420p` when encoded; the source's when remuxed        |
@@ -363,9 +391,9 @@ The database column holds JSON:
 | `retimed`                | `true` when `fps=` gave a rate other than the one the source's timestamps give   |
 | `poster`, `poster_frame` | the poster's path and the frame it shows; absent without a poster                |
 
-Metadata written by earlier versions lacks `provenance`, `lossless`, `retimed`,
-and `poster`; `Mp4Ref` reads it as an encoded video, not retimed, without a
-poster.
+Metadata written by earlier versions lacks `size`, `provenance`, `lossless`,
+`retimed`, and `poster`; `Mp4Ref` reads it as an encoded video, not retimed,
+without a poster, and asks the store for the file's size when it is needed.
 
 ## Checking files: `check_mp4`
 

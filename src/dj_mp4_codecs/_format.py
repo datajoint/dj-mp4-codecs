@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from datajoint import DataJointError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ["Mp4FormatError", "Mp4IncompleteError", "check_mp4"]
 
@@ -176,6 +180,38 @@ def check_mp4(head: bytes | bytearray | memoryview) -> None:
             raise
         # every read is bounds-checked; this is a last line of defense
         raise _fail("well-formed boxes", str(error)) from error
+
+
+# How many leading bytes _check_leading reads first, and how many reads it makes
+# at most: each reads at least twice as much as the one before.
+_FIRST_READ = 1 << 16
+_MAX_READS = 8
+
+
+def _check_leading(read: Callable[[int], bytes]) -> None:
+    """
+    Run :func:`check_mp4` on as many leading bytes of a file as it needs.
+
+    ``read(n)`` returns the first ``n`` bytes of the file, or all of them if
+    it is shorter. Reads 64 KiB first, then up to the end of ``moov`` once
+    :attr:`Mp4IncompleteError.needed` gives it: two reads at most for files
+    whose ``moov`` header lies in the first 64 KiB, as in every file the codec
+    writes. Raises ``Mp4IncompleteError`` if the file ends before ``moov``
+    does, or after ``_MAX_READS`` reads.
+    """
+    length = _FIRST_READ
+    for _ in range(_MAX_READS):
+        head = read(length)
+        try:
+            check_mp4(head)
+        except Mp4IncompleteError as error:
+            if len(head) < length or error.needed is None:
+                raise  # the file ends before moov does
+            length = max(error.needed, 2 * length)
+        else:
+            return
+    msg = f"no complete moov box in the first {length} bytes"
+    raise Mp4IncompleteError(msg, needed=length)
 
 
 def _find_moov(data: bytes) -> tuple[_Box, set[bytes]]:

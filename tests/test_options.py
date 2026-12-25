@@ -74,6 +74,7 @@ def test_metadata(store: MemoryBackend) -> None:
     assert stored == {
         "path": PATH,
         "store": "s",
+        "size": len(store.files[PATH]),
         "dtype": "uint8",
         "shape": [10, 32, 48, 3],
         "fps": pytest.approx(29.97002997),
@@ -358,3 +359,134 @@ def test_poster_reader_refuses_other_pngs() -> None:
             _png.decode_png(data)
     with pytest.raises(dj.DataJointError, match="uint8 gray or RGB"):
         _png.encode_png(np.zeros((2, 2), np.uint16))
+
+
+# The stored file
+
+
+def test_stored_file(store: MemoryBackend) -> None:
+    stored = _insert(Video(pattern(12, 32, 48), fps=30))
+    data = store.files[PATH]
+    ref = _fetch(stored)
+    reads = store.reads
+    assert ref.file_size == len(data)  # from the metadata
+    assert (store.reads, store.sizes) == (reads, 0)
+    assert ref.size == 12 * 32 * 48 * 3  # values, as for NpyRef
+    assert ref.read_head(100) == data[:100]
+    assert ref.read_head() == data[:65536]
+    assert ref.read_head(10**9) == data
+    assert ref.read_head(0) == b""
+    with ref.open() as file:
+        assert file.read() == data
+        file.seek(8)
+        assert file.read(4) == data[8:12]
+    ref.check()
+
+
+@pytest.mark.parametrize("n", [-1, 1.5, True, "8"])
+def test_read_head_refuses(n: Any) -> None:
+    ref = Mp4Ref({"path": PATH, "shape": [1, 2, 2], "dtype": "uint8"}, MemoryBackend())
+    with pytest.raises(ValueError, match="number of bytes"):
+        ref.read_head(n)
+
+
+def test_file_size_of_earlier_metadata() -> None:
+    """Without size in the metadata, the store is asked once."""
+    data = encode_mp4(Video(pattern(4, 16, 16), fps=30))
+    old = {"path": PATH, "store": None, "dtype": "uint8", "shape": [4, 16, 16, 3],
+           "fps": 30.0, "rate": "30"}  # fmt: skip
+    backend = MemoryBackend({PATH: data})
+    ref = Mp4Ref(old, backend)
+    assert ref.file_size == len(data)
+    assert ref.file_size == len(data)
+    assert (backend.sizes, backend.reads) == (1, 0)
+
+    class NoSize:
+        def get_buffer(self, path: str) -> bytes:
+            return backend.files[path]
+
+    plain = Mp4Ref(old, NoSize())
+    assert plain.file_size == len(data)
+    assert plain.read_head(10) == data[:10]
+    with plain.open() as file:
+        assert file.read() == data
+    plain.check()
+
+
+class _RangedStore(MemoryBackend):
+    """A store with a file system that reads byte ranges, as DataJoint's has."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__(files)
+        self.ranges: list[tuple[int, int]] = []
+        store = self
+
+        class FileSystem:
+            def cat_file(self, path: str, start: int, end: int) -> bytes:
+                assert path.startswith("/root/")
+                store.ranges.append((start, end))
+                return store.files[path.removeprefix("/root/")][start:end]
+
+        self.fs = FileSystem()
+
+    def _full_path(self, path: str) -> str:
+        return "/root/" + path
+
+    def get_buffer(self, path: str) -> bytes:
+        msg = f"downloaded the whole of {path}"
+        raise AssertionError(msg)
+
+
+def _padded(mp4: bytes, padding: int) -> bytes:
+    """``mp4`` with a free box of ``padding`` bytes after ftyp (offsets not fixed)."""
+    (ftyp,) = struct.unpack(">I", mp4[:4])
+    free = struct.pack(">I4s", padding, b"free") + bytes(padding - 8)
+    return mp4[:ftyp] + free + mp4[ftyp:]
+
+
+def test_check_reads_ranges_until_moov() -> None:
+    from dj_mp4_codecs import Mp4FormatError, Mp4IncompleteError  # noqa: PLC0415
+
+    mp4 = encode_mp4(Video(pattern(30, 16, 16), fps=30))
+    store = _RangedStore({PATH: mp4, "padded.mp4": _padded(mp4, 200_000)})
+    ref = Mp4Ref({"path": PATH, "shape": [30, 16, 16, 3], "dtype": "uint8"}, store)
+    ref.check()
+    assert store.ranges == [(0, 65536)]  # the codec's moov is in the first 64 KiB
+    assert ref.read_head(10) == mp4[:10]
+
+    store.ranges.clear()
+    padded = Mp4Ref({"path": "padded.mp4", "shape": [30, 16, 16, 3],
+                     "dtype": "uint8"}, store)  # fmt: skip
+    padded.check()
+    starts, ends = zip(*store.ranges, strict=True)
+    assert set(starts) == {0}
+    assert len(ends) == 3  # 64 KiB; up to the moov header; up to the end of moov
+    assert ends[0] == 65536
+    assert ends[1] >= 200_000
+
+    # broken and truncated files
+    broken = Mp4Ref({"path": "b.mp4", "shape": [1, 2, 2], "dtype": "uint8"},
+                    MemoryBackend({"b.mp4": b"\x00" * 64}))  # fmt: skip
+    with pytest.raises(Mp4FormatError, match="file type first"):
+        broken.check()
+    cut = Mp4Ref({"path": "c.mp4", "shape": [1, 2, 2], "dtype": "uint8"},
+                 MemoryBackend({"c.mp4": mp4[:200]}))  # fmt: skip
+    with pytest.raises(Mp4IncompleteError):
+        cut.check()
+
+
+def test_check_gives_up_after_bounded_reads() -> None:
+    from dj_mp4_codecs import Mp4IncompleteError, _format  # noqa: PLC0415
+
+    reads: list[int] = []
+
+    def endless(length: int) -> bytes:
+        """A file of padding boxes that never reaches moov."""
+        reads.append(length)
+        box = struct.pack(">I4s", 4096, b"free") + bytes(4088)
+        ftyp = struct.pack(">I4s4sI4s", 20, b"ftyp", b"isom", 0, b"avc1")
+        return (ftyp + box * (length // 4096 + 1))[:length]
+
+    with pytest.raises(Mp4IncompleteError, match="no complete moov box"):
+        _format._check_leading(endless)
+    assert len(reads) == _format._MAX_READS
