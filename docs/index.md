@@ -455,13 +455,28 @@ come back within a bound, or exactly, with `<npy@>` instead.
 
 The encoder writes no B-frames: every frame between keyframes is a P-frame,
 which the tests check from the decoded picture types. It gives keyframes the
-quantizer of the frames after them (x264 `ipratio=1.0`, where the default 1.4
-makes keyframes finer), so keyframes do not stand out as the best frames of
-every interval. Measured on synthetic 8-bit gray videos of 120 frames at 30 fps,
-`crf` 18, keyframes every 30 frames, decoded with PyAV (noise: uniform random
-values; smooth: a moving sine wave; smooth+noise: the wave plus Gaussian noise
-of standard deviation 6), with x264's default `ipratio` (1.4, as earlier
-versions encoded) and with 1.0:
+quantizer of the frames after them (x264 `ipratio=1.0`; the default, 1.4, gives
+keyframes a finer quantizer than the frames that follow). This removes the
+quality bonus keyframes otherwise get. It does not make every frame equally
+good: how much frame PSNR varies within a video depends on its content, and much
+of that variation has nothing to do with keyframes. Nor is it better quality at
+the same size: at the same `crf` it is a slightly different point on the same
+rate-quality curve, with slightly smaller files and a slightly lower mean PSNR.
+
+On recorded videos, compared with `ipratio` 1.4 at the same `crf`, `ipratio` 1.0
+narrowed the spread of frame PSNR within each video (max − min) by about 1.6 to
+1.9 dB, leaving 2.7 to 5.0 dB; for one kind of content the keyframes still
+scored 0.36 to 0.54 dB above the other frames on average. Files were 1.4 to 1.7
+% smaller, and the PSNR of each whole video about 0.12 dB lower.
+
+The tables below are **synthetic and illustrative**: they show the effect on
+generated content, where the keyframes' share is easy to isolate, and are not a
+prediction for any recording; measure your own with `ref.compare`. They were
+measured on synthetic 8-bit gray videos of 120 frames at 30 fps, `crf` 18,
+keyframes every 30 frames, decoded with PyAV (noise: uniform random values;
+smooth: a moving sine wave; smooth+noise: the wave plus Gaussian noise of
+standard deviation 6), with x264's default `ipratio` (1.4, as earlier versions
+encoded) and with 1.0:
 
 | content      | size    | `ipratio` | PSNR min / mean / max, dB | keyframes − others, dB | peak error min / mean / max | file, KiB |
 | ------------ | ------- | --------- | ------------------------- | ---------------------- | --------------------------- | --------- |
@@ -478,12 +493,13 @@ versions encoded) and with 1.0:
 | smooth+noise | 90×160  | 1.4       | 34.7 / 35.5 / 39.2        | +3.0                   | 12 / 20.7 / 27              | 238       |
 | smooth+noise | 90×160  | 1.0       | 34.8 / 35.4 / 36.3        | +0.7                   | 18 / 20.8 / 26              | 235       |
 
-For the noisy videos, the spread of frame PSNR (max − min), most of which was
-the keyframes' extra quality, falls from 3.1 to 4.5 dB to 0.1 to 1.5 dB; for the
-smooth ones from 0.9 to 2.0 dB to 0.7 to 1.6 dB. Files are 0.3 to 1.3 % smaller,
-the mean PSNR is 0 to 0.3 dB lower, and the worst frame's PSNR changes by −0.5
-to +0.1 dB. Peak errors hardly change: they follow `crf`. For the 90×160 videos,
-with `ipratio` 1.0:
+In these synthetic videos every frame is statistically like the others. For the
+noisy ones nearly all of the spread of frame PSNR was the keyframes' bonus: it
+falls from 3.1 to 4.5 dB to 0.1 to 1.5 dB. The smooth ones keep most of theirs:
+0.9 to 2.0 dB becomes 0.7 to 1.6 dB. Recorded videos keep more, as above. Files
+are 0.3 to 1.3 % smaller, the mean PSNR is 0 to 0.3 dB lower, and the worst
+frame's PSNR changes by −0.5 to +0.1 dB. Peak errors hardly change: they follow
+`crf`. For the synthetic 90×160 videos, with `ipratio` 1.0:
 
 | content      | `crf` | PSNR min / mean / max, dB | peak error mean / max | file, KiB |
 | ------------ | ----- | ------------------------- | --------------------- | --------- |

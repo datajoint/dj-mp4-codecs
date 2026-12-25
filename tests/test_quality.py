@@ -60,14 +60,16 @@ def test_encoded_frames_are_i_and_p(value: Video | VideoFile) -> None:
     ("kind", "spread"),
     [("noise", 0.5), ("smooth", 2.5), ("smooth+noise", 2.0)],
 )
-def test_keyframes_are_not_better_than_the_rest(
+def test_keyframes_get_no_quantizer_bonus(
     size: tuple[int, int], kind: str, spread: float
 ) -> None:
     """
     Keyframes get the quantizer of the other frames (ipratio=1).
 
-    With x264's default (ipratio=1.4) keyframes came out 2 to 4 dB better than
-    the frames after them, which made up most of the per-frame spread.
+    On these synthetic videos, with x264's default (ipratio=1.4) keyframes came
+    out 2 to 4 dB better than the frames after them, which made up most of the
+    per-frame spread. The bounds hold for this content only: on recorded
+    videos, frame PSNR varies with the content too.
     """
     frames = _content(kind, *size)
     result = quality(frames, decode_gray(encode_mp4(Video(frames, fps=30))))
