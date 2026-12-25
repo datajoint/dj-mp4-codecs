@@ -278,6 +278,9 @@ ZEROS = np.zeros((2, 4, 4), np.uint8)
         {"fps": Decimal("Infinity")},
         {"fps": Decimal("0.0001")},
         {"fps": Decimal(1001)},
+        {"fps": Decimal("1E+5000")},
+        {"fps": Decimal("1E-5000")},
+        {"fps": Decimal("1E+99999999")},
         {"fps": 30, "crf": 52},
         {"fps": 30, "crf": 0},
         {"fps": Fraction(1, 1002)},
@@ -312,6 +315,9 @@ ZEROS = np.zeros((2, 4, 4), np.uint8)
         "fps decimal inf",
         "fps decimal too low",
         "fps decimal too high",
+        "fps decimal huge exponent",
+        "fps decimal tiny exponent",
+        "fps decimal vast exponent",
         "crf",
         "crf 0 (lossless)",
         "fps below 1/1001",
@@ -367,6 +373,13 @@ def test_decimal_fps_is_exact(fps: Decimal, rate: Fraction) -> None:
     mp4 = encode_mp4(Video(GRAY[:3], fps=fps))
     with av.open(io.BytesIO(mp4)) as container:
         assert container.streams.video[0].average_rate == rate
+
+
+def test_fps_message_names_the_value_given() -> None:
+    with pytest.raises(dj.DataJointError, match=r"got Decimal\('-30'\)"):
+        Video(GRAY[:3], fps=Decimal(-30))
+    with pytest.raises(dj.DataJointError, match=r"got Decimal\('1E\+5000'\)"):
+        Video(GRAY[:3], fps=Decimal("1E+5000"))
 
 
 def test_decimal_fps_too_finely_divided() -> None:

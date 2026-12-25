@@ -188,24 +188,26 @@ class VideoFile:
 
 def _frame_rate(fps: Any) -> Fraction:
     """``fps`` as an exact fraction, or raise."""
+    given = fps  # named in the messages as passed
+    out_of_range = f"<mp4> needs fps from {MIN_FPS} to {MAX_FPS}, got {given!r}"
     if isinstance(fps, (np.integer, np.floating)):
         fps = fps.item()
     if isinstance(fps, Decimal):
-        if not fps.is_finite():
-            msg = f"<mp4> needs fps from {MIN_FPS} to {MAX_FPS}, got {fps!r}"
-            raise DataJointError(msg)
+        # The range is 1/1001 to 1000, so its exponent is -4 to 3; check that
+        # first, as converting a huge exponent to a Fraction fails or hangs.
+        if not fps.is_finite() or not -4 <= fps.adjusted() <= 3:
+            raise DataJointError(out_of_range)
         fps = Fraction(fps)  # exact: Decimal("29.97") is 2997/100
     if isinstance(fps, bool) or not isinstance(fps, (int, float, Fraction)):
-        msg = f"<mp4> needs fps as a number of frames per second, got {fps!r}"
+        msg = f"<mp4> needs fps as a number of frames per second, got {given!r}"
         raise DataJointError(msg)
     if not math.isfinite(fps) or not MIN_FPS <= fps <= MAX_FPS:
-        msg = f"<mp4> needs fps from {MIN_FPS} to {MAX_FPS}, got {fps!r}"
-        raise DataJointError(msg)
+        raise DataJointError(out_of_range)
     exact = Fraction(fps)
     rate = exact.limit_denominator(1001)
     if rate == 0 or abs(rate - exact) > exact / 10**6:
         msg = (
-            f"<mp4> cannot write fps {fps!r} as a frame rate; give it as a "
+            f"<mp4> cannot write fps {given!r} as a frame rate; give it as a "
             "fractions.Fraction with a denominator of at most 1001"
         )
         raise DataJointError(msg)
