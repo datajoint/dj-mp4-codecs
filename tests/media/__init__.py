@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import struct
+import subprocess
+import sys
 import tempfile
 from fractions import Fraction
 from pathlib import Path
@@ -12,6 +14,7 @@ from typing import Any
 import av
 import numpy as np
 import numpy.typing as npt
+import pytest
 
 # A minimal ISO base media file (MP4) box reader
 
@@ -275,3 +278,43 @@ class MemoryBackend:
 
     def put_file(self, local: str | Path, path: str) -> None:
         self.files[path] = Path(local).read_bytes()
+
+
+_X265_PROBE = """
+import io, av, numpy as np
+out = io.BytesIO()
+with av.open(out, "w", format="mp4") as c:
+    s = c.add_stream("libx265", rate=30)
+    s.width, s.height, s.pix_fmt = 64, 64, "yuv420p"
+    for _ in range(2):
+        for p in s.encode(av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), np.uint8), format="rgb24")):
+            c.mux(p)
+    for p in s.encode():
+        c.mux(p)
+"""
+
+
+def _x265_works() -> bool:
+    """Whether PyAV's libx265 encodes here. On some CI runners it aborts the
+    process, which no try/except can catch, so it is tried in a subprocess."""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", _X265_PROBE],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+X265 = _x265_works()
+needs_x265 = pytest.mark.skipif(
+    not X265, reason="PyAV's libx265 does not run on this platform"
+)
+
+
+def hevc_movie() -> bytes:
+    """An HEVC movie, or empty bytes where libx265 does not run (its tests skip)."""
+    return movie(codec="libx265") if X265 else b""

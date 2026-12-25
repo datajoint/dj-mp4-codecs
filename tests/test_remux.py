@@ -16,9 +16,11 @@ from dj_mp4_codecs import Mp4Codec, VideoFile, check_mp4, encode_mp4
 from .media import (
     decode_all,
     full_box_table,
+    hevc_movie,
     hide_first_frames,
     joined,
     movie,
+    needs_x265,
     packets,
     pattern,
     psnr,
@@ -138,7 +140,11 @@ def test_retime_with_b_frames() -> None:
 @pytest.mark.parametrize(
     ("source", "message"),
     [
-        (movie(codec="libx265"), r"stores H\.264 video, got hevc; pass transcode=True"),
+        pytest.param(
+            hevc_movie(),
+            r"stores H\.264 video, got hevc; pass transcode=True",
+            marks=needs_x265,
+        ),
         (movie(codec="mpeg4"), r"stores H\.264 video, got mpeg4; pass transcode=True"),
         (movie(pix_fmt="yuv422p"), r"\(yuv420p\), got yuv422p; pass transcode=True"),
         (movie(pix_fmt="yuv420p10le"), r"got yuv420p10le; pass transcode=True"),
@@ -245,7 +251,7 @@ def test_drop_streams() -> None:
 @pytest.mark.parametrize(
     "source",
     [
-        movie(codec="libx265"),
+        pytest.param(hevc_movie(), marks=needs_x265),
         movie(codec="mpeg4"),
         movie(pix_fmt="yuv444p"),
         movie(pix_fmt="yuv420p10le"),
