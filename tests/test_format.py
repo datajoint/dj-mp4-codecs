@@ -297,12 +297,12 @@ def test_refuses(value: object) -> None:
 
 
 def test_encoder_errors_are_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
-    from dj_mp4_codecs import codecs  # noqa: PLC0415
+    from dj_mp4_codecs import _write  # noqa: PLC0415
 
-    def fail(*_: object) -> bytes:
+    def fail(*_: object, **__: object) -> int:
         raise av.error.ArgumentError(22, "refused by libx264")
 
-    monkeypatch.setattr(codecs, "_encode", fail)
+    monkeypatch.setattr(_write, "_encode_frames", fail)
     with pytest.raises(dj.DataJointError, match="<mp4> encoding failed"):
         encode_mp4(Video(RGB, fps=30))
 

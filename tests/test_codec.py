@@ -8,7 +8,9 @@ import datajoint as dj
 import numpy as np
 import pytest
 
-from dj_mp4_codecs import Mp4Ref, Video
+from dj_mp4_codecs import Mp4Ref, Video, VideoFile, check_mp4
+
+from .media import decode_all, movie, packets
 
 FRAMES, HEIGHT, WIDTH = 24, 32, 48
 # each frame a flat gray level that identifies it
@@ -91,3 +93,49 @@ def test_insert_refuses(schema: dj.Schema, value: object) -> None:
     with pytest.raises(dj.DataJointError, match="<mp4>"):
         recording.insert1({"id": 1, "movie": value})
     assert len(recording()) == 0
+
+
+def test_remux_roundtrip(schema: dj.Schema) -> None:
+    recording = _table(schema)
+    source = movie(60, gop=25, bframes=3, rate=Fraction(30000, 1001))
+    recording.insert1({"id": 1, "movie": VideoFile(source)})
+    ref = (recording & {"id": 1}).fetch1("movie")
+    assert ref.provenance == "remux"
+    assert ref.lossless
+    assert ref.fps == Fraction(30000, 1001)
+    full = decode_all(source)
+    np.testing.assert_array_equal(ref[20:30], full[20:30])
+    np.testing.assert_array_equal(ref.load(), full)
+    stored = ref._backend.get_buffer(ref.path)
+    check_mp4(stored)
+    assert packets(stored) == packets(source)
+
+
+def test_poster_is_collected_with_the_movie(schema: dj.Schema) -> None:
+    recording = _table(schema)
+    recording.insert1({"id": 1, "movie": Video(NUMBERED, fps=30, poster=5)})
+    recording.insert1({"id": 2, "movie": Video(NUMBERED, fps=30)})
+    ref = (recording & {"id": 1}).fetch1("movie")
+    assert ref.poster_path == ref.path.removesuffix(".mp4") + ".png"
+    assert _levels(ref.poster()[None]) == [5]
+    backend = ref._backend
+    assert backend.exists(ref.path)
+    assert backend.exists(ref.poster_path)
+
+    collector = dj.gc.GarbageCollector(schema, store="store")
+    report = collector.collect(dry_run=True)
+    assert report["scan_errors"] == []
+    assert report["schema_paths_stored"] == 3
+    assert report["orphaned_schema_paths"] == []  # the poster counts as referenced
+
+    (recording & {"id": 1}).delete()
+    report = collector.collect(dry_run=False)
+    assert sorted(report["orphaned_schema_paths"]) == sorted(
+        [ref.path, ref.poster_path]
+    )
+    assert report["schema_paths_deleted"] == 2
+    assert not backend.exists(ref.path)
+    assert not backend.exists(ref.poster_path)
+    # the other row's movie is untouched
+    other = (recording & {"id": 2}).fetch1("movie")
+    assert _levels(other[3:5]) == [3, 4]

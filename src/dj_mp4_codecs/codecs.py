@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import io
-import math
+import json
 import tempfile
-from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -14,288 +12,36 @@ import numpy as np
 from datajoint import DataJointError
 from datajoint.builtin_codecs import NpyRef, SchemaCodec
 
-if TYPE_CHECKING:
-    from types import ModuleType
-    from typing import BinaryIO
+from ._png import decode_png, encode_png
+from ._read import read_frames
+from ._values import (
+    CODEC,
+    ENCODE,
+    REMUX,
+    Video,
+    VideoFile,
+    _check_value,
+    _frame_rate,
+    _poster_index,
+)
+from ._write import _write, _Written, encode_mp4
 
+if TYPE_CHECKING:
     import numpy.typing as npt
 
-MAX_FPS = 1000
-"""The highest frame rate the codec writes, in frames per second."""
-
-MIN_FPS = Fraction(1, 1001)
-"""The lowest frame rate the codec writes: one frame every 1001 seconds."""
-
-DEFAULT_GOP = 30
-"""Frames from one keyframe to the next, unless ``Video.gop`` says otherwise."""
-
-MAX_GOP = 600
-DEFAULT_CRF = 18
-"""x264 constant rate factor: 1 is the best quality, 51 the worst (0, lossless, needs a profile other than High); 18 looks lossless to most viewers."""
-
-# Every file carries these; the decoder and the tests rely on them.
-CODEC = "h264"
-PROFILE = "high"
-PIX_FMT = "yuv420p"
-# x264 settings: a keyframe exactly every `gop` frames and no B-frames, so a frame's
-# decode order is its display order and a read never starts more than `gop - 1`
-# frames before the frame asked for. The color tags say what the conversion from
-# RGB used (BT.601, limited range), so players convert back the same way.
-_X264_PARAMS = (
-    "scenecut=0:bframes=0:colorprim=smpte170m:transfer=smpte170m:"
-    "colormatrix=smpte170m:range=tv"
-)
-
-
-def _av() -> ModuleType:
-    """Import PyAV, or say how to install it."""
-    try:
-        import av  # noqa: PLC0415
-    except ImportError as error:  # pragma: no cover - av is a dependency
-        msg = (
-            "<mp4> needs PyAV (the `av` package) to read and write MP4 files; "
-            "install it with `pip install av` or reinstall dj-mp4-codecs"
-        )
-        raise ImportError(msg) from error
-    return av
-
-
-@dataclass(frozen=True)
-class Video:
-    """
-    Frames and the frame rate to play them at: the value ``<mp4@>`` stores.
-
-    An array alone does not say how fast to play it, so the codec takes the
-    frames together with ``fps`` and refuses a bare array.
-
-    Parameters
-    ----------
-    frames : numpy.ndarray
-        ``uint8`` array of shape (frames, height, width) for grayscale video, or
-        (frames, height, width, 3) for RGB. Height and width must be even.
-    fps : int, float, or fractions.Fraction
-        Frames per second, from 1/1001 to 1000. Any rate in that range is
-        accepted, however slow; check the units if it is below 1. Use
-        ``Fraction(30000, 1001)`` for NTSC rates; a float is read as the nearest fraction with a
-        denominator of at most 1001.
-    crf : int
-        x264 constant rate factor, 1 to 51; lower is better quality and larger files.
-    gop : int
-        Frames from one keyframe to the next, 1 to 600. A read of frame ``i``
-        decodes at most ``gop`` frames, from the keyframe at or before ``i``.
-    """
-
-    frames: npt.NDArray[np.uint8]
-    fps: float | Fraction
-    crf: int = DEFAULT_CRF
-    gop: int = DEFAULT_GOP
-
-
-def _frame_rate(fps: Any) -> Fraction:
-    """``fps`` as an exact fraction, or raise."""
-    if isinstance(fps, (np.integer, np.floating)):
-        fps = fps.item()
-    if isinstance(fps, bool) or not isinstance(fps, (int, float, Fraction)):
-        msg = f"<mp4> needs fps as a number of frames per second, got {fps!r}"
-        raise DataJointError(msg)
-    if not math.isfinite(fps) or not MIN_FPS <= fps <= MAX_FPS:
-        msg = f"<mp4> needs fps from {MIN_FPS} to {MAX_FPS}, got {fps!r}"
-        raise DataJointError(msg)
-    exact = Fraction(fps)
-    rate = exact.limit_denominator(1001)
-    if rate == 0 or abs(rate - exact) > exact / 10**6:
-        msg = (
-            f"<mp4> cannot write fps {fps!r} as a frame rate; give it as a "
-            "fractions.Fraction with a denominator of at most 1001"
-        )
-        raise DataJointError(msg)
-    return rate
-
-
-def _int_in(name: str, value: Any, low: int, high: int) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, np.integer))
-        or not low <= value <= high
-    ):
-        msg = f"<mp4> needs {name} as an integer from {low} to {high}, got {value!r}"
-        raise DataJointError(msg)
-    return int(value)
-
-
-def _check_video(value: Any) -> Fraction:
-    """Raise unless ``value`` is a :class:`Video` the codec writes faithfully; return its rate."""
-    if isinstance(value, np.ndarray):
-        msg = (
-            "<mp4> needs the frame rate with the frames: insert "
-            "dj_mp4_codecs.Video(frames, fps=...) instead of a bare array"
-        )
-        raise DataJointError(msg)
-    if not isinstance(value, Video):
-        msg = f"<mp4> requires dj_mp4_codecs.Video, got {type(value).__name__}"
-        raise DataJointError(msg)
-    frames: Any = value.frames  # a dataclass field, not checked at runtime
-    if not isinstance(frames, np.ndarray):
-        msg = (
-            f"<mp4> needs Video.frames as a numpy.ndarray, got {type(frames).__name__}"
-        )
-        raise DataJointError(msg)
-    if frames.dtype != np.uint8:
-        msg = (
-            f"<mp4> stores uint8 frames, got {frames.dtype}; scale the frames "
-            "to 0-255 and convert them, or store the array with <npy@>"
-        )
-        raise DataJointError(msg)
-    if not (frames.ndim == 3 or (frames.ndim == 4 and frames.shape[3] == 3)):
-        msg = (
-            "<mp4> requires frames of shape (frames, height, width) or "
-            f"(frames, height, width, 3), got shape {frames.shape}"
-        )
-        raise DataJointError(msg)
-    count, height, width = frames.shape[:3]
-    if count == 0 or height == 0 or width == 0:
-        msg = f"<mp4> cannot store an empty video, got shape {frames.shape}"
-        raise DataJointError(msg)
-    if height % 2 or width % 2:
-        msg = (
-            f"<mp4> needs an even height and width, got {height} x {width}: H.264 "
-            "with 4:2:0 chroma stores one color sample per 2 x 2 pixels. Crop the "
-            "frames (e.g. frames[:, : h // 2 * 2, : w // 2 * 2]) or pad them "
-            "before inserting"
-        )
-        raise DataJointError(msg)
-    _int_in("crf", value.crf, 1, 51)
-    _int_in("gop", value.gop, 1, MAX_GOP)
-    return _frame_rate(value.fps)
-
-
-def encode_mp4(video: Video) -> bytes:
-    """
-    Encode a :class:`Video` as an H.264 MP4 file.
-
-    The file has one video track, H.264 High profile, ``yuv420p``, at a constant
-    frame rate, with a keyframe every ``video.gop`` frames, no B-frames, and the
-    ``moov`` box before ``mdat`` so that browsers start playing before the whole
-    file has arrived. The encoding is lossy.
-
-    Returns
-    -------
-    bytes
-        A complete MP4 file.
-    """
-    rate = _check_video(video)
-    av = _av()
-    frames = video.frames
-    try:
-        return _encode(av, frames, rate, video)
-    except av.error.FFmpegError as error:
-        msg = f"<mp4> encoding failed: {error}"
-        raise DataJointError(msg) from error
-
-
-def _encode(av: ModuleType, frames: Any, rate: Fraction, video: Video) -> bytes:
-    """Write ``frames`` as an MP4 file and return its bytes."""
-    gray = frames.ndim == 3
-    height, width = frames.shape[1:3]
-    with tempfile.TemporaryDirectory() as tmp:
-        # FFmpeg moves moov to the front by rereading the finished file by name
-        path = Path(tmp) / "video.mp4"
-        with av.open(
-            str(path), "w", format="mp4", options={"movflags": "+faststart"}
-        ) as container:
-            stream = container.add_stream("libx264", rate=rate)
-            stream.width, stream.height = width, height
-            stream.pix_fmt = PIX_FMT
-            stream.time_base = 1 / rate
-            stream.codec_context.gop_size = video.gop
-            stream.codec_context.max_b_frames = 0
-            stream.options = {
-                "profile": PROFILE,
-                "preset": "medium",
-                "crf": str(video.crf),
-                "x264-params": _X264_PARAMS,
-            }
-            for index, image in enumerate(frames):
-                frame = av.VideoFrame.from_ndarray(
-                    np.ascontiguousarray(image), format="gray" if gray else "rgb24"
-                )
-                frame = frame.reformat(format=PIX_FMT)
-                frame.pts = index
-                container.mux(stream.encode(frame))
-            container.mux(stream.encode())
-        return path.read_bytes()
-
-
-def read_frames(
-    file: BinaryIO | bytes,
-    start: int,
-    stop: int,
-    *,
-    fps: float | Fraction,
-    gray: bool,
-) -> npt.NDArray[np.uint8]:
-    """
-    Decode frames ``start`` to ``stop - 1`` of an MP4 file.
-
-    Seeks to the keyframe at or before ``start`` and decodes from there, so a
-    read decodes at most ``gop - 1`` frames it does not return.
-
-    Parameters
-    ----------
-    file : file-like or bytes
-        A seekable binary file, or the whole file's bytes.
-    start, stop : int
-        The frames to return, counted from 0.
-    fps : int, float, or fractions.Fraction
-        The frame rate the file was written at, which maps timestamps to frames.
-    gray : bool
-        Return (frames, height, width) from the luma plane, instead of
-        (frames, height, width, 3) RGB.
-
-    Returns
-    -------
-    numpy.ndarray
-        ``uint8`` frames.
-    """
-    av = _av()
-    rate = _frame_rate(fps)
-    if isinstance(file, bytes):
-        file = io.BytesIO(file)
-    images: list[npt.NDArray[np.uint8]] = []
-    with av.open(file, "r") as container:
-        stream = container.streams.video[0]
-        time_base = stream.time_base
-        if start > 0:
-            container.seek(
-                round(Fraction(start) / rate / time_base),
-                stream=stream,
-                backward=True,
-                any_frame=False,
-            )
-        for frame in container.decode(stream):
-            index = round(frame.pts * time_base * rate)
-            if index < start:
-                continue
-            if index >= stop:
-                break
-            images.append(frame.to_ndarray(format="gray" if gray else "rgb24"))
-    if len(images) != stop - start:
-        msg = (
-            f"<mp4> decoded {len(images)} frames, expected {stop - start} "
-            f"(frames {start}..{stop - 1}); the stored file may be truncated"
-        )
-        raise DataJointError(msg)
-    return np.stack(images)
+__all__ = ["Mp4Codec", "Mp4Ref", "Video", "VideoFile", "encode_mp4", "read_frames"]
 
 
 class Mp4Ref(NpyRef):  # type: ignore[misc]
     """
     Lazy reference to a video stored as an .mp4 file.
 
-    Like :class:`NpyRef`, it gives the shape and dtype without I/O. ``ref[i]``
-    and ``ref[a:b]`` decode only the frames asked for, starting from the nearest
-    keyframe before them; ``load()`` and ``numpy.asarray(ref)`` decode them all.
-    Decoded frames are close to, not equal to, the inserted frames.
+    Like :class:`NpyRef`, it gives the shape and dtype without I/O, and also
+    the frame rate, keyframe interval, provenance, and poster from the stored
+    metadata. ``ref[i]`` and ``ref[a:b]`` decode only the frames asked for,
+    starting from the nearest keyframe before them; ``load()`` and
+    ``numpy.asarray(ref)`` decode them all. Decoding needs PyAV; the metadata
+    does not.
     """
 
     __slots__ = ()
@@ -303,12 +49,64 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
     @property
     def fps(self) -> Fraction:
         """Frames per second, as stored."""
-        return Fraction(self._meta["rate"])
+        rate = self._meta.get("rate")
+        if rate is not None:
+            return Fraction(rate)
+        return _frame_rate(self._meta["fps"])
 
     @property
-    def gop(self) -> int:
-        """Frames from one keyframe to the next."""
-        return int(self._meta["gop"])
+    def gop(self) -> int | None:
+        """The most frames from one keyframe to the next, or None if unknown."""
+        gop = self._meta.get("gop")
+        return None if gop is None else int(gop)
+
+    @property
+    def crf(self) -> int | None:
+        """The x264 constant rate factor, or None for a remuxed video."""
+        crf = self._meta.get("crf")
+        return None if crf is None else int(crf)
+
+    @property
+    def provenance(self) -> str:
+        """How the file was made: ``"encode"``, ``"remux"``, or ``"transcode"``."""
+        return str(self._meta.get("provenance", ENCODE))
+
+    @property
+    def lossless(self) -> bool:
+        """Whether the stored file holds the inserted value without loss (a remux)."""
+        return bool(self._meta.get("lossless", self.provenance == REMUX))
+
+    @property
+    def poster_path(self) -> str | None:
+        """The store path of the poster PNG, or None if there is none."""
+        poster = self._meta.get("poster")
+        return None if poster is None else str(poster)
+
+    @property
+    def poster_frame(self) -> int | None:
+        """The index of the frame the poster shows, or None if there is none."""
+        frame = self._meta.get("poster_frame")
+        return None if frame is None or self.poster_path is None else int(frame)
+
+    def poster(self) -> npt.NDArray[np.uint8]:
+        """
+        Download and decode the poster image.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``uint8`` (height, width) or (height, width, 3).
+
+        Raises
+        ------
+        DataJointError
+            If the video was stored without a poster.
+        """
+        path = self.poster_path
+        if path is None:
+            msg = "<mp4> this video was stored without a poster"
+            raise DataJointError(msg)
+        return decode_png(self._backend.get_buffer(path))
 
     def _loaded(self) -> npt.NDArray[np.uint8] | None:
         """The frames, if :meth:`load` has decoded them."""
@@ -411,23 +209,33 @@ def _primary_key(key: dict[str, Any] | None) -> dict[str, Any]:
     return {k: v for k, v in (key or {}).items() if not k.startswith("_")}
 
 
+def _poster_png(path: Path, written: _Written, index: int) -> bytes:
+    """The PNG of frame ``index`` of the file at ``path``, as stored."""
+    with path.open("rb") as file:
+        image = read_frames(
+            file, index, index + 1, fps=written.rate, gray=len(written.shape) == 3
+        )[0]
+    return encode_png(image)
+
+
 class Mp4Codec(SchemaCodec):  # type: ignore[misc]
     """
     Schema-addressed storage for videos as H.264 .mp4 files.
 
-    The ``<mp4@>`` codec stores ``uint8`` frame stacks as MP4 files that browsers
-    play natively, using the same schema-addressed paths as ``<npy@>``:
+    The ``<mp4@>`` codec stores videos as MP4 files that browsers play
+    natively, using the same schema-addressed paths as ``<npy@>``:
     ``{schema_prefix}/{schema}/{table}/{pk}/{attribute}_{token}.mp4``.
-    H.264 with 4:2:0 chroma is lossy: decoded frames are close to the inserted
-    ones, not equal to them. Store data that must come back exactly with
-    ``<npy@>``.
 
     Store only - requires ``@`` modifier. Installing ``dj-mp4-codecs`` registers
     ``<mp4@>`` with DataJoint through the ``datajoint.codecs`` entry point.
 
-    Values are :class:`Video` objects, which carry the frame rate:
-        - ``uint8`` frames of shape (frames, height, width): grayscale
-        - ``uint8`` frames of shape (frames, height, width, 3): RGB
+    Values:
+        - :class:`Video`: ``uint8`` frames, gray (frames, height, width) or RGB
+          (frames, height, width, 3), with their frame rate. Encoded with x264,
+          which is lossy: decoded frames are close to the inserted ones.
+        - :class:`VideoFile`: an H.264 MP4 or MOV file, remuxed without
+          re-encoding, so the stored file decodes to the same frames as the
+          source; or with ``transcode=True``, re-encoded.
 
     Height and width must be even. Other values are refused.
 
@@ -448,29 +256,35 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
         ref[100:110]                              # decodes from the keyframe before 100
 
     Storage Details:
-        - File format: MP4, one H.264 High profile video track, yuv420p, constant
-          frame rate, moov before mdat
-        - Path: ``{schema_prefix}/{schema}/{table}/{pk}/{attribute}_{token}.mp4``
-        - Database column: JSON with
-          ``{path, store, dtype, shape, fps, rate, codec, profile, pix_fmt, gop, crf}``
+        - File format: see "Output format" in the README; :func:`check_mp4`
+          checks it
+        - Path: ``{schema_prefix}/{schema}/{table}/{pk}/{attribute}_{token}.mp4``,
+          and the poster, if any, at the same path with ``.png``
+        - Database column: JSON with ``{path, store, dtype, shape, fps, rate,
+          codec, profile, pix_fmt, gop, crf, provenance, lossless}``, and
+          ``{poster, poster_frame}`` with a poster
 
-    Deletion: Requires garbage collection via ``dj.gc.GarbageCollector``.
+    Deletion: Requires garbage collection via ``dj.gc.GarbageCollector``, which
+    finds the movie and its poster through :meth:`referenced_paths`.
     """
 
     name = "mp4"
 
     def validate(self, value: Any) -> None:
         """
-        Validate that value is a :class:`Video` the codec writes faithfully.
+        Validate that value is a :class:`Video` or :class:`VideoFile` the codec takes.
+
+        A :class:`VideoFile` is only checked for its options here; its contents
+        are checked when it is encoded.
 
         Raises
         ------
         DataJointError
             If value is not a Video of uint8 frames of shape (frames, height,
             width[, 3]) with even height and width, a frame rate from 1/1001 to
-            1000, and a valid crf and gop.
+            1000, and a valid crf and gop; or a VideoFile with valid options.
         """
-        _check_video(value)
+        _check_value(value)
 
     def encode(
         self,
@@ -481,43 +295,56 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
         store_name: str | None = None,
     ) -> dict[str, Any]:
         """
-        Encode the video as MP4 and upload it to storage.
+        Write the video as MP4 and upload it, and its poster, to storage.
 
         Returns
         -------
         dict
             JSON metadata: ``{path, store, dtype, shape, fps, rate, codec,
-            profile, pix_fmt, gop, crf}``.
+            profile, pix_fmt, gop, crf, provenance, lossless}``, and
+            ``{poster, poster_frame}`` with a poster.
         """
-        rate = _check_video(value)
+        _check_value(value)
         context = _require_context(context, "schema", "table", "field", "config")
         config = context["config"]
-        data = encode_mp4(value)
-        path, _ = self._build_path(
-            context["schema"],
-            context["table"],
-            context["field"],
-            _primary_key(key),
-            ext=".mp4",
-            store_name=store_name,
-            config=config,
-        )
-        backend = self._get_backend(store_name, config=config)
-        backend.put_buffer(data, path)
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "video.mp4"
+            written = _write(value, local)
+            poster = _poster_index(value.poster, written.shape[0])
+            png = None if poster is None else _poster_png(local, written, poster)
+            path, _ = self._build_path(
+                context["schema"],
+                context["table"],
+                context["field"],
+                _primary_key(key),
+                ext=".mp4",
+                store_name=store_name,
+                config=config,
+            )
+            backend = self._get_backend(store_name, config=config)
+            backend.put_file(local, path)
         resolve = getattr(config, "resolve_store_name", None)
-        return {
+        stored = {
             "path": path,
             "store": resolve(store_name) if resolve else store_name,
             "dtype": "uint8",
-            "shape": list(value.frames.shape),
-            "fps": float(rate),
-            "rate": str(rate),
+            "shape": list(written.shape),
+            "fps": float(written.rate),
+            "rate": str(written.rate),
             "codec": CODEC,
-            "profile": PROFILE,
-            "pix_fmt": PIX_FMT,
-            "gop": int(value.gop),
-            "crf": int(value.crf),
+            "profile": written.profile,
+            "pix_fmt": written.pix_fmt,
+            "gop": written.gop,
+            "crf": written.crf,
+            "provenance": written.provenance,
+            "lossless": written.provenance == REMUX,
         }
+        if png is not None:
+            poster_path = _poster_path(path)
+            backend.put_buffer(png, poster_path)
+            stored["poster"] = poster_path
+            stored["poster_frame"] = poster
+        return stored
 
     def decode(
         self,
@@ -531,3 +358,29 @@ class Mp4Codec(SchemaCodec):  # type: ignore[misc]
         config = _require_context(context, "config")["config"]
         backend = self._get_backend(stored.get("store"), config=config)
         return Mp4Ref(stored, backend)
+
+    def referenced_paths(self, stored: Any) -> list[tuple[str, str | None]]:
+        """
+        The store paths a stored value references: the movie, and its poster.
+
+        Garbage collection calls this on the stored metadata, so the poster
+        counts as referenced while its row exists and as an orphan after.
+        """
+        value = stored
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                return []
+        if not isinstance(value, dict) or "path" not in value:
+            return []
+        store = value.get("store")
+        paths = [(value["path"], store)]
+        if value.get("poster"):
+            paths.append((value["poster"], store))
+        return paths
+
+
+def _poster_path(path: str) -> str:
+    """The poster's path: the movie's, with ``.png`` for ``.mp4``."""
+    return path.removesuffix(".mp4") + ".png"
