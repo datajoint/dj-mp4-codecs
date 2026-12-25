@@ -112,7 +112,7 @@ def _one(boxes: list[_Box], kind: bytes, parent: str, invariant: str) -> _Box:
     return found[0]
 
 
-def check_mp4(head: bytes) -> None:
+def check_mp4(head: bytes | bytearray | memoryview) -> None:
     """
     Check that an MP4 file is in the format the ``<mp4@>`` codec writes.
 
@@ -138,7 +138,7 @@ def check_mp4(head: bytes) -> None:
 
     Parameters
     ----------
-    head : bytes
+    head : bytes, bytearray, or memoryview
         The file, or its first bytes. Any bytes-like object is accepted.
 
     Raises
@@ -339,7 +339,7 @@ class _Bits:
             self.pos += 1
         return value
 
-    def ue(self) -> int:
+    def exp_golomb(self) -> int:
         zeros = 0
         while self.u(1) == 0:
             zeros += 1
@@ -347,8 +347,8 @@ class _Bits:
                 raise _fail("H.264", "the sequence parameter set is malformed")
         return (1 << zeros) - 1 + self.u(zeros)
 
-    def se(self) -> int:
-        code = self.ue()
+    def signed_exp_golomb(self) -> int:
+        code = self.exp_golomb()
         return (code + 1) // 2 if code % 2 else -(code // 2)
 
 
@@ -357,14 +357,14 @@ def _parse_sps(sps: bytes) -> tuple[int, int]:
     bits = _Bits(sps[1:])  # after the NAL header
     profile = bits.u(8)
     bits.u(16)  # constraint flags, level
-    bits.ue()  # seq_parameter_set_id
+    bits.exp_golomb()  # seq_parameter_set_id
     chroma, luma_depth, chroma_depth = 1, 8, 8
     if profile in _HIGH_PROFILES:
-        chroma = bits.ue()
+        chroma = bits.exp_golomb()
         if chroma == 3:
             bits.u(1)  # separate_colour_plane_flag
-        luma_depth = bits.ue() + 8
-        chroma_depth = bits.ue() + 8
+        luma_depth = bits.exp_golomb() + 8
+        chroma_depth = bits.exp_golomb() + 8
         bits.u(1)  # qpprime_y_zero_transform_bypass_flag
         if bits.u(1):  # seq_scaling_matrix_present_flag
             for i in range(12 if chroma == 3 else 8):
@@ -381,32 +381,37 @@ def _parse_sps(sps: bytes) -> tuple[int, int]:
             "4:2:0, 8 bits",
             f"{luma_depth}-bit luma and {chroma_depth}-bit chroma, not 8-bit",
         )
-    bits.ue()  # log2_max_frame_num_minus4
-    order = bits.ue()  # pic_order_cnt_type
+    bits.exp_golomb()  # log2_max_frame_num_minus4
+    order = bits.exp_golomb()  # pic_order_cnt_type
     if order == 0:
-        bits.ue()
+        bits.exp_golomb()
     elif order == 1:
         bits.u(1)
-        bits.se()
-        bits.se()
-        cycle = bits.ue()
+        bits.signed_exp_golomb()
+        bits.signed_exp_golomb()
+        cycle = bits.exp_golomb()
         if cycle > 255:
             raise _fail("H.264", "the sequence parameter set is malformed")
         for _ in range(cycle):
-            bits.se()
+            bits.signed_exp_golomb()
     elif order != 2:
         raise _fail("H.264", "the sequence parameter set is malformed")
-    bits.ue()  # max_num_ref_frames
+    bits.exp_golomb()  # max_num_ref_frames
     bits.u(1)  # gaps_in_frame_num_value_allowed_flag
-    width_mbs = bits.ue() + 1
-    height_units = bits.ue() + 1
+    width_mbs = bits.exp_golomb() + 1
+    height_units = bits.exp_golomb() + 1
     frame_mbs_only = bits.u(1)
     if not frame_mbs_only:
         bits.u(1)  # mb_adaptive_frame_field_flag
     bits.u(1)  # direct_8x8_inference_flag
     left = right = top = bottom = 0
     if bits.u(1):  # frame_cropping_flag
-        left, right, top, bottom = bits.ue(), bits.ue(), bits.ue(), bits.ue()
+        left, right, top, bottom = (
+            bits.exp_golomb(),
+            bits.exp_golomb(),
+            bits.exp_golomb(),
+            bits.exp_golomb(),
+        )
     # 4:2:0 crops in units of 2 pixels, twice that vertically for field coding
     unit_y = 2 * (2 - frame_mbs_only)
     width = 16 * width_mbs - 2 * (left + right)
@@ -419,7 +424,7 @@ def _skip_scaling_list(bits: _Bits, size: int) -> None:
     last = following = 8
     for _ in range(size):
         if following:
-            following = (last + bits.se() + 256) % 256
+            following = (last + bits.signed_exp_golomb() + 256) % 256
         last = following or last
 
 

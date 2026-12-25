@@ -7,8 +7,7 @@ import struct
 import tempfile
 import zlib
 from fractions import Fraction
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import datajoint as dj
 import numpy as np
@@ -17,6 +16,9 @@ import pytest
 from dj_mp4_codecs import Mp4Codec, Mp4Ref, Video, VideoFile, check_mp4, encode_mp4
 
 from .media import MemoryBackend, decode_all, movie, packets, pattern, psnr
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 PATH = "s/t/id=1/movie_abc123.mp4"
 CONTEXT = {"schema": "s", "table": "t", "field": "movie", "config": object()}
@@ -42,7 +44,7 @@ def _insert(value: Video | VideoFile) -> dict[str, Any]:
 
 
 def _fetch(stored: dict[str, Any]) -> Mp4Ref:
-    return Mp4Codec().decode(stored, context=CONTEXT)  # type: ignore[no-any-return]
+    return Mp4Codec().decode(stored, context=CONTEXT)
 
 
 # Round trips
@@ -106,7 +108,8 @@ def test_remux_metadata(store: MemoryBackend) -> None:
     assert ref.lossless
 
 
-def test_transcode_metadata(store: MemoryBackend) -> None:
+@pytest.mark.usefixtures("store")
+def test_transcode_metadata() -> None:
     stored = _insert(VideoFile(movie(codec="mpeg4"), transcode=True, gop=6))
     assert (stored["provenance"], stored["lossless"]) == ("transcode", False)
     assert (stored["crf"], stored["gop"]) == (18, 6)
@@ -124,7 +127,8 @@ def test_metadata_of_earlier_versions() -> None:
     assert ref.lossless is False
     assert ref.poster_path is None
     assert ref.poster_frame is None
-    assert (ref.fps, ref.gop, ref.crf) == (30, 30, 18)
+    assert ref.fps == 30
+    assert (ref.gop, ref.crf) == (30, 18)
     assert Mp4Codec().referenced_paths(old) == [(PATH, None)]
     with pytest.raises(dj.DataJointError, match="without a poster"):
         ref.poster()
@@ -240,7 +244,8 @@ def test_poster(store: MemoryBackend, gray: bool, poster: int, index: int) -> No
     ]
 
 
-def test_poster_of_remuxed_file(store: MemoryBackend) -> None:
+@pytest.mark.usefixtures("store")
+def test_poster_of_remuxed_file() -> None:
     source = movie(30, bframes=3, gop=10)
     stored = _insert(VideoFile(source, poster=12))
     ref = _fetch(stored)
@@ -307,4 +312,4 @@ def test_poster_reader_refuses_other_pngs() -> None:
         with pytest.raises(dj.DataJointError, match="poster is not a PNG"):
             _png.decode_png(data)
     with pytest.raises(dj.DataJointError, match="uint8 gray or RGB"):
-        _png.encode_png(np.zeros((2, 2), np.uint16))  # type: ignore[arg-type]
+        _png.encode_png(np.zeros((2, 2), np.uint16))

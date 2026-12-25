@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 from fractions import Fraction
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import av
 import datajoint as dj
@@ -15,12 +15,16 @@ from dj_mp4_codecs import Mp4Codec, VideoFile, check_mp4, encode_mp4
 
 from .media import decode_all, full_box_table, movie, packets, pattern, psnr, stbl
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 
 def _rate(mp4: bytes) -> Fraction:
     with av.open(io.BytesIO(mp4)) as container:
         stream = container.streams.video[0]
-        assert stream.average_rate is not None
-        return Fraction(stream.average_rate)
+        rate = stream.average_rate
+        assert rate is not None
+        return Fraction(rate.numerator, rate.denominator)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +143,7 @@ def test_drop_streams() -> None:
         movie(pix_fmt="yuv444p"),
         movie(pix_fmt="yuv420p10le"),
         movie(bframes=3),
-    ],  # fmt: skip
+    ],
     ids=["hevc", "mpeg4", "4:4:4", "10-bit", "h264"],
 )
 def test_transcode(source: bytes) -> None:

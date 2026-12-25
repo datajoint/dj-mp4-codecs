@@ -86,14 +86,13 @@ def test_truncated_says_so(length: int) -> None:
 def test_needed_reaches_the_end_of_moov() -> None:
     end = moov_end(GOOD)
     head = GOOD[:100]
-    while True:
-        try:
+    while len(head) < end:
+        with pytest.raises(Mp4IncompleteError) as info:
             check_mp4(head)
-            break
-        except Mp4IncompleteError as error:
-            assert error.needed is not None
-            head = GOOD[: error.needed]
+        assert info.value.needed is not None
+        head = GOOD[: info.value.needed]
     assert len(head) == end
+    check_mp4(head)
 
 
 def test_incomplete_is_a_format_error() -> None:

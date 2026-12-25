@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 from fractions import Fraction
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import av
 import numpy as np
@@ -13,6 +13,9 @@ import pytest
 from dj_mp4_codecs import Mp4Ref, Video, VideoFile, _read, encode_mp4
 
 from .media import MemoryBackend, decode_all, movie, pattern
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 COUNT = 600
 
@@ -44,7 +47,7 @@ def _ranges(keyframes: list[int], count: int) -> list[tuple[int, int]]:
     return sorted(ranges)
 
 
-SOURCES = {
+SOURCES: dict[str, tuple[Callable[[], bytes], Fraction, list[int]]] = {
     # the codec's own encoding: no B-frames, a keyframe every `gop` frames
     "encode gop 250": (
         lambda: encode_mp4(
@@ -64,7 +67,7 @@ SOURCES = {
             VideoFile(
                 movie(COUNT, 16, 32, gop=100, bframes=2, rate=Fraction(30000, 1001))
             )
-        ),  # fmt: skip
+        ),
         Fraction(30000, 1001),
         list(range(0, COUNT, 100)),
     ),

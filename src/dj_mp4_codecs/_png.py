@@ -59,39 +59,44 @@ def decode_png(data: bytes) -> npt.NDArray[np.uint8]:
     DataJointError
         If ``data`` is not such a file.
     """
-    chunks = []
-    pos = len(_SIGNATURE)
     try:
-        if data[:pos] != _SIGNATURE:
-            msg = "not a PNG file"
-            raise ValueError(msg)
-        while pos < len(data):
-            (length,) = struct.unpack_from(">I", data, pos)
-            kind = data[pos + 4 : pos + 8]
-            body = data[pos + 8 : pos + 8 + length]
-            (crc,) = struct.unpack_from(">I", data, pos + 8 + length)
-            if zlib.crc32(kind + body) & 0xFFFFFFFF != crc:
-                msg = f"bad CRC in chunk {kind!r}"
-                raise ValueError(msg)
-            chunks.append((kind, body))
-            pos += 12 + length
-        kinds = [kind for kind, _ in chunks]
-        if kinds != [b"IHDR", b"IDAT", b"IEND"]:
-            msg = f"chunks {kinds}, not IHDR, IDAT, IEND"
-            raise ValueError(msg)
-        width, height, depth, color, *rest = struct.unpack(">IIBBBBB", chunks[0][1])
-        channels = {v: k for k, v in _COLOR_TYPES.items()}[color]
-        if depth != 8 or any(rest):
-            msg = "not an 8-bit, non-interlaced image"
-            raise ValueError(msg)
-        stream = np.frombuffer(zlib.decompress(chunks[1][1]), np.uint8)
-        raw = stream.reshape(height, 1 + width * channels)
-        if not (raw[:, 0] == _UP).all():
-            msg = "rows not filtered with Up"
-            raise ValueError(msg)
+        return _decode_png(data)
     except (ValueError, KeyError, struct.error, zlib.error) as error:
         msg = f"<mp4> poster is not a PNG file the codec writes: {error}"
         raise DataJointError(msg) from error
+
+
+def _decode_png(data: bytes) -> npt.NDArray[np.uint8]:
+    """Decode a PNG file written by :func:`encode_png`, or raise ``ValueError``."""
+    pos = len(_SIGNATURE)
+    if data[:pos] != _SIGNATURE:
+        msg = "not a PNG file"
+        raise ValueError(msg)
+    chunks = []
+    while pos < len(data):
+        (length,) = struct.unpack_from(">I", data, pos)
+        kind = data[pos + 4 : pos + 8]
+        body = data[pos + 8 : pos + 8 + length]
+        (crc,) = struct.unpack_from(">I", data, pos + 8 + length)
+        if zlib.crc32(kind + body) & 0xFFFFFFFF != crc:
+            msg = f"bad CRC in chunk {kind!r}"
+            raise ValueError(msg)
+        chunks.append((kind, body))
+        pos += 12 + length
+    kinds = [kind for kind, _ in chunks]
+    if kinds != [b"IHDR", b"IDAT", b"IEND"]:
+        msg = f"chunks {kinds}, not IHDR, IDAT, IEND"
+        raise ValueError(msg)
+    width, height, depth, color, *rest = struct.unpack(">IIBBBBB", chunks[0][1])
+    channels = {v: k for k, v in _COLOR_TYPES.items()}[color]
+    if depth != 8 or any(rest):
+        msg = "not an 8-bit, non-interlaced image"
+        raise ValueError(msg)
+    stream = np.frombuffer(zlib.decompress(chunks[1][1]), np.uint8)
+    raw = stream.reshape(height, 1 + width * channels)
+    if not (raw[:, 0] == _UP).all():
+        msg = "rows not filtered with Up"
+        raise ValueError(msg)
     rows = np.cumsum(raw[:, 1:], axis=0, dtype=np.uint8)
     shape = (height, width) if channels == 1 else (height, width, 3)
     image: npt.NDArray[np.uint8] = rows.reshape(shape)
