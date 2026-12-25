@@ -5,28 +5,39 @@ paths.
 
 ## Overview
 
-This package provides a DataJoint codec that stores stacks of `uint8` frames,
-grayscale or RGB, as MP4 files in object storage, using DataJoint's
-schema-addressed storage system. Every stored file is an H.264 video that web
-browsers play natively, so a stored recording can be watched from its URL
-without converting it. Reading back is lazy: the shape and frame rate are known
-without I/O, and a range of frames is decoded from the nearest keyframe instead
-of from the start of the file.
+This package provides a DataJoint codec that stores videos as MP4 files in
+object storage, using DataJoint's schema-addressed storage system. It takes
+stacks of `uint8` frames, grayscale or RGB, and encodes them; or it takes H.264
+files that are already encoded and stores their coded frames as they are. Every
+stored file is an H.264 video in one strict format that web browsers play
+natively, so a stored recording can be watched from its URL without converting
+it. Reading back is lazy: the shape and frame rate are known without I/O, and a
+range of frames is decoded from the nearest keyframe instead of from the start
+of the file.
 
-H.264 compression with 4:2:0 chroma subsampling is **lossy**: decoded frames are
-close to the inserted ones, not equal to them. Store arrays that must come back
-exactly with `<npy@>`, or single images with
-[`<png@>`](https://github.com/datajoint/dj-png-codecs).
+H.264 compression with 4:2:0 chroma subsampling is **lossy**: frames encoded
+from an array decode close to the inserted ones, not equal to them. Store arrays
+that must come back exactly with `<npy@>`, or single images with
+[`<png@>`](https://github.com/datajoint/dj-png-codecs). A file that is already
+H.264 is stored without re-encoding it, so it loses nothing more.
 
 ## Features
 
 - **Playable files**: every stored video is an H.264 MP4 that browsers play
   natively, and that starts playing before it has fully downloaded
+- **One format, checkable**: every stored file satisfies the invariants under
+  [Output format](#output-format), and `check_mp4` checks them from the file's
+  first bytes
+- **Lossless remux**: an H.264 MP4 or MOV file is stored with its coded frames
+  copied byte for byte, so it decodes to exactly the frames the source decodes
+  to
 - **Lazy loading**: shape, dtype, and frame rate are known without downloading
-  the file
+  the file, or installing PyAV
 - **Random access**: `ref[i]` and `ref[a:b]` decode fewer than one keyframe
-  interval of frames they do not return; on remote stores only the byte ranges
-  needed are read
+  interval of frames they do not return, B-frames or not; on remote stores only
+  the byte ranges needed are read
+- **Poster images**: optionally, one frame is stored as a PNG file next to the
+  movie, and garbage collection removes it with the movie
 - **Strict input**: values the codec cannot write as given are refused with a
   message saying why, never silently converted
 - **Schema-addressed storage**: paths mirror the database structure
@@ -36,19 +47,24 @@ exactly with `<npy@>`, or single images with
 ## Installation
 
 ```bash
-pip install dj-mp4-codecs
+pip install 'dj-mp4-codecs[av]'
 ```
 
-Requires Python 3.10 or later, `datajoint>=2.3.4`, and
-[PyAV](https://pyav.basswood-io.com/) (`av`), which is installed with the
-package and brings its own FFmpeg build with the x264 encoder.
+Requires Python 3.10 or later and `datajoint>=2.3.4`. The `av` extra installs
+[PyAV](https://pyav.basswood-io.com/), which brings its own FFmpeg build with
+the x264 encoder. Encoding, remuxing, and decoding frames need it.
+
+Without the extra (`pip install dj-mp4-codecs`), the package still imports and
+registers `<mp4@>`: tables declare, rows fetch, and an `Mp4Ref` gives the shape,
+dtype, frame rate, and other stored metadata, and `check_mp4` works. Inserting
+or decoding frames then raises `ImportError`, saying to install the extra.
 
 ## Quick Start
 
 ```python
 import datajoint as dj
 import numpy as np
-from dj_mp4_codecs import Video
+from dj_mp4_codecs import Video, VideoFile
 
 schema = dj.Schema("my_schema")
 
@@ -64,6 +80,9 @@ class Recording(dj.Manual):
 
 frames = np.zeros((300, 480, 640), np.uint8)  # (frames, height, width)
 Recording.insert1({"recording_id": 1, "movie": Video(frames, fps=30)})
+
+# an H.264 file from a camera, stored without re-encoding
+Recording.insert1({"recording_id": 2, "movie": VideoFile("session.mp4")})
 
 # Fetch returns a lazy reference
 ref = (Recording & {"recording_id": 1}).fetch1("movie")
@@ -91,36 +110,125 @@ dj.config["stores"] = {
 
 ### `<mp4@>` / `<mp4@store>`
 
-Store videos as MP4 files with schema-addressed paths.
+Store videos as MP4 files with schema-addressed paths. The codec takes two kinds
+of values: a `Video`, frames to encode, and a `VideoFile`, a file already
+encoded.
 
-**Values.** An array does not say how fast to play it, so the codec takes a
-`Video`, which carries the frames together with the frame rate:
+#### Frames: `Video`
+
+An array does not say how fast to play it, so the codec takes a `Video`, which
+carries the frames together with the frame rate:
 
 ```python
-Video(frames, fps, crf=18, gop=30)
+Video(frames, fps, crf=18, gop=30, poster=None, frame_axis=0)
 ```
 
-| field    | meaning                                                                                |
-| -------- | -------------------------------------------------------------------------------------- |
-| `frames` | `uint8` array, (frames, height, width) for grayscale or (frames, height, width, 3) RGB |
-| `fps`    | frames per second: an `int`, `float`, or `fractions.Fraction`, 1/1001 to 1000          |
-| `crf`    | x264 constant rate factor, 1 to 51; lower is better quality and larger files           |
-| `gop`    | frames from one keyframe to the next, 1 to 600                                         |
+`poster` and `frame_axis` are keyword-only.
+
+| field        | meaning                                                                                |
+| ------------ | -------------------------------------------------------------------------------------- |
+| `frames`     | `uint8` array, (frames, height, width) for grayscale or (frames, height, width, 3) RGB |
+| `fps`        | frames per second: an `int`, `float`, or `fractions.Fraction`, 1/1001 to 1000          |
+| `crf`        | x264 constant rate factor, 1 to 51; lower is better quality and larger files           |
+| `gop`        | frames from one keyframe to the next, 1 to 600                                         |
+| `poster`     | `True` to store the first frame as a PNG poster, or the index of the frame to store    |
+| `frame_axis` | the axis that counts frames: `0`, or `-1` for frames last (see below)                  |
 
 A float `fps` is read as the nearest fraction with a denominator of at most
 1001, so `29.97` is stored as 2997/100; give NTSC rates as
 `Fraction(30000, 1001)`.
 
-**Refused values.** The codec raises `DataJointError`, and stores nothing, for:
+**Frames on the last axis.** Some recordings come as (height, width, frames), or
+(height, width, 3, frames) for RGB. Pass `frame_axis=-1` for these two layouts;
+no others are accepted. The default stays frames first, and the codec does not
+guess: a (480, 640, 300) array is 480 frames of 640 × 300 pixels unless
+`frame_axis=-1` says otherwise. When an array is refused with the default and
+would be accepted with `frame_axis=-1`, the error message says so. Fetched
+videos are always frames first.
 
-- a bare array, or anything else that is not a `Video`
+#### Encoded files: `VideoFile`
+
+```python
+VideoFile(
+    source,
+    fps=None,
+    transcode=False,
+    drop_streams=False,
+    crf=None,
+    gop=None,
+    poster=None,
+)
+```
+
+`source` is a path (`str` or `os.PathLike`) or the file's bytes; the other
+fields are keyword-only. By default the file is **remuxed**: its coded H.264
+frames are copied into the codec's file format with PyAV, without decoding or
+re-encoding them, and the result is moved to fast start. The stored file decodes
+to exactly the frames the source decodes to; the tests check this, and that each
+frame's coded bytes are unchanged.
+
+A source can be remuxed when it is an MP4 or MOV file whose one video stream is
+H.264, 4:2:0 at 8 bits per sample (`yuv420p`, or `yuvj420p`, the same layout
+tagged full range), with an even height and width, that starts with a keyframe.
+Its profile, color tags, keyframe positions, and B-frames are kept as they are.
+
+| field          | meaning                                                                                                           |
+| -------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `fps`          | by default the frame rate is read exactly from the source's timestamps; give it to retime the frames at this rate |
+| `transcode`    | `True` to decode the source and re-encode it as a `Video` is encoded, instead of copying its frames               |
+| `drop_streams` | `True` to store the video alone when the source also has audio, data, or subtitle streams                         |
+| `crf`, `gop`   | encoder settings, only with `transcode=True`; the defaults are those of `Video`                                   |
+| `poster`       | as for `Video`                                                                                                    |
+
+**Frame rate.** Without `fps`, the source's frame timestamps must be evenly
+spaced, and the rate is exactly one frame per spacing: 1001 ticks of a 30000 Hz
+clock is stored as 30000/1001, never as 29.97. A source whose timestamps are not
+evenly spaced (a variable frame rate) is refused, since one rate would not
+describe it. With `fps=`, the frames are kept in display order and given that
+constant rate; their coded bytes are unchanged. The timestamps of the stored
+file are rewritten in either case: frame `i` is shown at `i / fps`.
+
+**Other streams.** The stored file holds one video track and nothing else. A
+source with audio, data (such as timecode), or subtitle streams is refused,
+unless `drop_streams=True`, which leaves them out.
+
+**Transcoding.** A source that cannot be remuxed (another codec, such as HEVC; a
+pixel format other than 4:2:0 at 8 bits; a container other than MP4 or MOV; an
+edit list that hides frames) is refused with a message suggesting
+`transcode=True`. With it, the source is decoded, converted to RGB, and encoded
+with the codec's own settings (`crf`, `gop`, High profile, no B-frames), as a
+`Video` would be. Decoded frames are then close to the source's, not equal to
+them. `transcode=True` always re-encodes, also a source that could be remuxed.
+It does not change the size: an odd height or width is refused even then.
+
+The stored metadata records which of these happened (`provenance`: `"encode"`,
+`"remux"`, or `"transcode"`) and whether the stored file holds the inserted
+value without loss (`lossless`: true only for a remux).
+
+#### Refused values
+
+The codec raises `DataJointError`, and stores nothing, for:
+
+- a bare array, or anything else that is not a `Video` or `VideoFile`
 - frames that are not `uint8`, not of shape (frames, height, width) or (frames,
-  height, width, 3), or that hold no frames
-- an odd height or width (see below)
+  height, width, 3) (or with `frame_axis=-1`, (height, width, frames) or
+  (height, width, 3, frames)), or that hold no frames; a `frame_axis` other than
+  0 or -1
+- an odd height or width (see below), in a `Video` or a `VideoFile`
 - a missing, non-numeric, non-finite, zero, negative, too low (below 1/1001), or
   too high `fps`, or one that no fraction with a denominator of at most 1001
   matches to within one part in a million
-- `crf` or `gop` out of range
+- `crf` or `gop` out of range, or given to a `VideoFile` without
+  `transcode=True`
+- a `poster` that is not `True`, `False`, `None`, or the index of a frame
+- a `VideoFile` whose source is not a file or bytes, does not open as a video,
+  or has no video stream or more than one
+- unless `transcode=True`: a `VideoFile` that is not H.264, not 4:2:0 at 8 bits,
+  not MP4 or MOV, does not start with a keyframe, or has frames that its edit
+  list hides
+- a `VideoFile` with other streams, unless `drop_streams=True`
+- a `VideoFile` with frames without timestamps or with repeated timestamps, or,
+  without `fps`, with timestamps that are not evenly spaced
 
 **Even height and width.** H.264 with 4:2:0 chroma stores one color sample for
 each 2 × 2 block of pixels, so both dimensions must be even. The codec refuses
@@ -130,20 +238,55 @@ rely on metadata that players ignore, so the file in the store would no longer
 show what was inserted. Crop (`frames[:, : h // 2 * 2, : w // 2 * 2]`) or pad
 the frames yourself, knowing which you chose.
 
-**Fetching.** Fetch returns an `Mp4Ref`:
+#### Poster
 
-| expression                      | result                                                      |
-| ------------------------------- | ----------------------------------------------------------- |
-| `ref.shape`, `ref.dtype`        | as inserted, without I/O                                    |
-| `ref.fps`, `ref.gop`            | the frame rate as a `Fraction`, and the keyframe interval   |
-| `ref[i]`, `ref.frame(i)`        | one frame                                                   |
-| `ref[a:b]`, `ref.frames(a, b)`  | frames `a` to `b - 1`, decoded from the keyframe before `a` |
-| `ref.load()`, `np.asarray(ref)` | every frame, cached on the reference                        |
+With `poster=True` (the first frame) or `poster=i` (frame `i`; negative counts
+from the end), the codec also stores that frame as a PNG image at the movie's
+path with `.png` for `.mp4`:
+
+```
+my_schema/recording/recording_id=1/movie_x8f2a1.mp4
+my_schema/recording/recording_id=1/movie_x8f2a1.png
+```
+
+The image is the frame as the stored movie decodes it, gray (8-bit grayscale)
+for gray videos and RGB otherwise; a remuxed video is RGB. It is written as
+strictly as `<png@>` writes images: the signature, `IHDR`, one `IDAT`, and
+`IEND`, and no other chunk; 8 bits per sample, not interlaced. The metadata
+names it (`poster`, `poster_frame`), and the codec's `referenced_paths()`
+returns it with the movie, so DataJoint's garbage collection counts it as
+referenced while the row exists and removes it with the movie after the row is
+deleted.
+
+#### Fetching
+
+Fetch returns an `Mp4Ref`:
+
+| expression                      | result                                                        |
+| ------------------------------- | ------------------------------------------------------------- |
+| `ref.shape`, `ref.dtype`        | as stored, without I/O                                        |
+| `ref.fps`, `ref.gop`            | the frame rate as a `Fraction`, and the keyframe interval     |
+| `ref.crf`                       | the x264 constant rate factor, or `None` for a remuxed video  |
+| `ref.provenance`                | `"encode"`, `"remux"`, or `"transcode"`                       |
+| `ref.lossless`                  | whether the file holds the inserted value without loss        |
+| `ref.poster_path`               | the poster's store path, or `None`                            |
+| `ref.poster()`                  | the poster image, downloaded and decoded                      |
+| `ref[i]`, `ref.frame(i)`        | one frame                                                     |
+| `ref[a:b]`, `ref.frames(a, b)`  | frames `a` to `b - 1`, decoded from the keyframe at or before |
+| `ref.load()`, `np.asarray(ref)` | every frame, cached on the reference                          |
 
 Grayscale videos are returned as (frames, height, width) from the luma plane,
-RGB videos as (frames, height, width, 3). Values are `uint8`.
+RGB and remuxed videos as (frames, height, width, 3). Values are `uint8`.
 
-**Stored metadata.** The database column holds JSON:
+Reads place each decoded frame by its presentation timestamp, so videos with
+B-frames read correctly, and if a seek lands on a keyframe after the first frame
+asked for, the read seeks further back. The tests check `frame(i)` and
+`frames(a, b)` against a full decode for keyframe gaps of up to 250 frames, with
+and without B-frames, at the first and last frames and across keyframes.
+
+#### Stored metadata
+
+The database column holds JSON:
 
 ```json
 {
@@ -151,48 +294,115 @@ RGB videos as (frames, height, width, 3). Values are `uint8`.
   "store": "mystore",
   "dtype": "uint8",
   "shape": [300, 480, 640],
-  "fps": 30.0,
-  "rate": "30",
+  "fps": 29.97002997002997,
+  "rate": "30000/1001",
   "codec": "h264",
   "profile": "high",
   "pix_fmt": "yuv420p",
   "gop": 30,
-  "crf": 18
+  "crf": 18,
+  "provenance": "encode",
+  "lossless": false,
+  "poster": "my_schema/recording/recording_id=1/movie_x8f2a1.png",
+  "poster_frame": 0
 }
 ```
 
-`rate` is the exact frame rate as a fraction; `fps` is the same rate as a
-number, for queries.
+| key                      | meaning                                                                          |
+| ------------------------ | -------------------------------------------------------------------------------- |
+| `rate`                   | the exact frame rate as a fraction                                               |
+| `fps`                    | the same rate as a number, for queries                                           |
+| `profile`, `pix_fmt`     | as in the file: `high`, `yuv420p` when encoded; the source's when remuxed        |
+| `gop`                    | the most frames from one keyframe to the next (or to the end)                    |
+| `crf`                    | the x264 constant rate factor; `null` when remuxed                               |
+| `provenance`             | `encode` (a `Video`), `remux` (a `VideoFile`), or `transcode` (`transcode=True`) |
+| `lossless`               | `true` when the file holds the inserted value without loss: only for a remux     |
+| `poster`, `poster_frame` | the poster's path and the frame it shows; absent without a poster                |
+
+Metadata written by earlier versions lacks `provenance`, `lossless`, and
+`poster`; `Mp4Ref` reads it as an encoded video without a poster.
+
+## Checking files: `check_mp4`
+
+```python
+from dj_mp4_codecs import check_mp4, Mp4FormatError, Mp4IncompleteError
+
+check_mp4(head)  # bytes: the file, or its first bytes
+```
+
+`check_mp4(head)` checks invariants 1 to 7 below from the leading bytes of a
+file, all but what lies after `moov` (that there is one `mdat`). It returns
+`None` when they hold, and raises `Mp4FormatError` naming the first one that
+does not, as in `not a strict <mp4> file: fast start: mdat comes before moov`.
+
+`head` may be a prefix of the file, as long as it reaches the end of the `moov`
+box: a few kilobytes plus about 12 bytes per frame for the codec's files. When
+it ends before `moov` does, and nothing before that breaks the format, it raises
+`Mp4IncompleteError`, a subclass of `Mp4FormatError`, whose `needed` attribute
+is the number of leading bytes to read next (the end of `moov` once its header
+has been seen). Catch it first:
+
+```python
+length = 64 * 1024
+while True:
+    try:
+        check_mp4(read_first_bytes(length))
+        break
+    except Mp4IncompleteError as error:
+        length = max(error.needed, 2 * length)
+```
+
+A truncated file raises `Mp4IncompleteError` too. For any other content, garbage
+included, `check_mp4` raises nothing but `Mp4FormatError`, which is both a
+`ValueError` and a `DataJointError`; it raises `TypeError` only for an argument
+that is not bytes-like. It is pure Python and works without PyAV. The codec runs
+it on every file before uploading it.
 
 ## Output format
 
 Every file the codec writes satisfies these invariants. Each can be checked from
 the file's bytes with an ISO base media file format (MP4) box reader; the tests
-in `tests/test_format.py` do exactly that.
+in `tests/test_format.py` and `tests/test_check.py` do exactly that, and
+`check_mp4` checks invariants 1 to 7.
 
 1. **File type first.** The file starts with an `ftyp` box (bytes 4 to 8 are
    `ftyp`) with major brand `isom` and compatible brands including `avc1`.
 2. **Fast start.** There is exactly one `moov` box and one `mdat` box at the top
    level, and `moov` comes before `mdat`, so a player can start before the media
-   data has arrived. The codec writes `ftyp`, `moov`, `free`, `mdat`. The track
-   may carry an `edts`/`elst` edit list; its one entry starts at media time 0.
+   data has arrived. Only padding (`free`, `skip`, `wide`) may lie between
+   `ftyp` and `moov`; the codec writes `ftyp`, `moov`, `free`, `mdat`. The file
+   is not fragmented. The track may carry an `edts`/`elst` edit list with one
+   entry, which starts at media time 0, or for a remuxed video with B-frames at
+   the decoding delay, so that the first frame shown is frame 0.
 3. **One video track, no audio.** `moov` holds exactly one `trak`; its `hdlr`
    handler type is `vide`. There is no `soun` track, nor any other track.
-4. **H.264 High profile.** The track's `stsd` holds exactly one sample entry,
-   `avc1`, whose width and height are the frames' width and height. Its `avcC`
-   box has configuration version 1 and profile indication 100 (High).
-5. **4:2:0, 8 bits.** The pixel format is `yuv420p`, BT.601 limited range,
-   tagged as such in the H.264 stream (colour primaries, transfer, and matrix
-   `smpte170m`). Grayscale frames are written as the luma plane with neutral
-   chroma.
-6. **Constant frame rate.** The `stts` box has exactly one entry: every frame
+4. **H.264.** The track's `stsd` holds exactly one sample entry, `avc1`, whose
+   width and height are the frames' width and height, with an `avcC` box of
+   configuration version 1.
+5. **4:2:0, 8 bits.** The sequence parameter set in `avcC` says 4:2:0 chroma
+   (`chroma_format_idc` 1) and 8 bits per luma and chroma sample: the pixel
+   format is `yuv420p` (`yuvj420p` for a remuxed full-range source).
+6. **Even height and width.** The picture size the SPS gives (after cropping) is
+   the sample entry's, and both are even.
+7. **Constant frame rate.** The `stts` box has exactly one entry: every frame
    lasts the same time, `1 / fps`.
-7. **Regular keyframes, no B-frames.** The `stss` box lists samples 1, 1 +
+
+Files encoded by the codec (`provenance` `encode` or `transcode`) also satisfy:
+
+8. **High profile, BT.601.** The `avcC` profile indication is 100 (High). The
+   pixel format is `yuv420p`, BT.601 limited range, tagged as such in the H.264
+   stream (colour primaries, transfer, and matrix `smpte170m`). Grayscale frames
+   are written as the luma plane with neutral chroma.
+9. **Regular keyframes, no B-frames.** The `stss` box lists samples 1, 1 +
    `gop`, 1 + 2 × `gop`, …: a keyframe exactly every `gop` frames, and no
    others. There is no `ctts` box: frames are stored in display order.
 
-Invariants 2 to 6 are what browsers need to play the file natively; invariant 7
-bounds a random read to decoding at most `gop` frames.
+Remuxed files keep the source's profile (any 8-bit 4:2:0 H.264 profile, such as
+Baseline, Main, or High), color tags, keyframe positions, and B-frames.
+
+Invariants 1 to 7 are what browsers need to play the file natively; invariant 9
+bounds a random read of an encoded file to decoding at most `gop` frames, and
+`gop` in the metadata bounds it for a remuxed file.
 
 ## Development
 
@@ -201,7 +411,7 @@ bounds a random read to decoding at most `gop` frames.
 ```bash
 git clone https://github.com/datajoint/dj-mp4-codecs.git
 cd dj-mp4-codecs
-uv sync
+uv sync --all-extras
 ```
 
 ### Testing
@@ -210,10 +420,11 @@ uv sync
 uv run pytest
 ```
 
-The format tests run without Docker. The database tests start MySQL and a MinIO
-S3 server in Docker through testcontainers, run against both a local folder and
-an S3 bucket, and are skipped when Docker is not available. Set `MINIO_IMAGE` to
-use a different MinIO image.
+Run `uv sync --all-extras` first. The format, remux, seek, and `check_mp4` tests
+run without Docker; they make their test movies with PyAV. The database tests
+start MySQL and a MinIO S3 server in Docker through testcontainers, run against
+both a local folder and an S3 bucket, and are skipped when Docker is not
+available. Set `MINIO_IMAGE` to use a different MinIO image.
 
 ### Code Style
 
