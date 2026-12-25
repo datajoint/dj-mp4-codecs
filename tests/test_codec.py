@@ -10,7 +10,7 @@ import pytest
 
 from dj_mp4_codecs import Mp4Ref, Video, VideoFile, check_mp4
 
-from .media import decode_all, movie, packets
+from .media import decode_all, movie, packets, unchecked
 
 FRAMES, HEIGHT, WIDTH = 24, 32, 48
 # each frame a flat gray level that identifies it
@@ -85,7 +85,11 @@ def test_stored_metadata(schema: dj.Schema) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [NUMBERED, Video(NUMBERED[:, :31], fps=30), Video(NUMBERED, fps=0)],
+    [
+        NUMBERED,
+        unchecked(Video, NUMBERED[:, :31], fps=30),
+        unchecked(Video, NUMBERED, fps=0),
+    ],
     ids=["bare array", "odd height", "fps 0"],
 )
 def test_insert_refuses(schema: dj.Schema, value: object) -> None:

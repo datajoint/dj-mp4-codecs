@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import os
 import struct
@@ -256,6 +257,27 @@ def packets(data: bytes) -> list[bytes]:
     with av.open(io.BytesIO(data)) as container:
         stream = container.streams.video[0]
         return [bytes(p) for p in container.demux(stream) if p.size]
+
+
+def unchecked(cls: type[Any], *args: Any, **fields: Any) -> Any:
+    """
+    An instance of the dataclass ``cls`` built without running its checks.
+
+    ``Video`` and ``VideoFile`` refuse bad values at construction; this makes
+    one that holds them anyway, to test that the codec's own checks refuse it.
+    """
+    value = object.__new__(cls)
+    names = [f.name for f in dataclasses.fields(cls)]
+    given = dict(zip(names, args, strict=False)) | fields
+    for f in dataclasses.fields(cls):
+        if f.name in given:
+            item = given[f.name]
+        elif f.default is not dataclasses.MISSING:
+            item = f.default
+        else:
+            continue
+        object.__setattr__(value, f.name, item)
+    return value
 
 
 class MemoryBackend:

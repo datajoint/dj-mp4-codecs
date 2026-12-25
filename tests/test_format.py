@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import struct
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
@@ -14,6 +15,9 @@ import numpy.typing as npt
 import pytest
 
 from dj_mp4_codecs import Mp4Codec, Mp4Ref, Video, encode_mp4, read_frames
+
+from .media import packets as packets_of
+from .media import unchecked
 
 FRAMES, HEIGHT, WIDTH = 40, 32, 48
 
@@ -234,45 +238,66 @@ def test_read_past_end() -> None:
 
 @pytest.mark.parametrize(
     "value",
+    [np.zeros((2, 4, 4), np.uint8), [[0, 1], [1, 0]]],
+    ids=["bare array", "list"],
+)
+def test_refuses_other_values(value: object) -> None:
+    with pytest.raises(dj.DataJointError, match="<mp4>"):
+        Mp4Codec().validate(value)
+    with pytest.raises(dj.DataJointError, match="<mp4>"):
+        encode_mp4(value)  # type: ignore[arg-type]
+
+
+ZEROS = np.zeros((2, 4, 4), np.uint8)
+
+
+@pytest.mark.parametrize(
+    "fields",
     [
-        np.zeros((2, 4, 4), np.uint8),
-        [[0, 1], [1, 0]],
-        Video([[0]], fps=30),  # type: ignore[arg-type]
-        Video(np.zeros((2, 4, 4), np.float32), fps=30),
-        Video(np.zeros((2, 4, 4), np.uint16), fps=30),
-        Video(np.zeros((2, 4, 4, 4), np.uint8), fps=30),
-        Video(np.zeros((2, 4, 4, 1), np.uint8), fps=30),
-        Video(np.zeros((4, 4), np.uint8), fps=30),
-        Video(np.zeros((0, 4, 4), np.uint8), fps=30),
-        Video(np.zeros((2, 5, 4), np.uint8), fps=30),
-        Video(np.zeros((2, 4, 7, 3), np.uint8), fps=30),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=0),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=-30),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=float("nan")),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=float("inf")),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=1001),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=None),  # type: ignore[arg-type]
-        Video(np.zeros((2, 4, 4), np.uint8), fps="30"),  # type: ignore[arg-type]
-        Video(np.zeros((2, 4, 4), np.uint8), fps=True),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=0.0001),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=30, crf=52),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=30, crf=0),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=Fraction(1, 1002)),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=30, gop=0),
-        Video(np.zeros((2, 4, 4), np.uint8), fps=30, gop=2.5),  # type: ignore[arg-type]
+        {"frames": [[0]]},
+        {"frames": np.zeros((2, 4, 4), np.float32)},
+        {"frames": np.zeros((2, 4, 4), np.uint16)},
+        {"frames": np.zeros((2, 4, 4, 4), np.uint8)},
+        {"frames": np.zeros((2, 4, 4, 2), np.uint8)},
+        {"frames": np.zeros((4, 4), np.uint8)},
+        {"frames": np.zeros((0, 4, 4), np.uint8)},
+        {"frames": np.zeros((2, 5, 4), np.uint8)},
+        {"frames": np.zeros((2, 4, 7, 3), np.uint8)},
+        {"frames": np.zeros((2, 4, 6, 1), np.uint8), "frame_axis": -1},
+        {"fps": 0},
+        {"fps": -30},
+        {"fps": float("nan")},
+        {"fps": float("inf")},
+        {"fps": 1001},
+        {"fps": None},
+        {"fps": "30"},
+        {"fps": True},
+        {"fps": 0.0001},
+        {"fps": Decimal("NaN")},
+        {"fps": Decimal("sNaN")},
+        {"fps": Decimal("Infinity")},
+        {"fps": Decimal("0.0001")},
+        {"fps": Decimal(1001)},
+        {"fps": 30, "crf": 52},
+        {"fps": 30, "crf": 0},
+        {"fps": Fraction(1, 1002)},
+        {"fps": 30, "gop": 0},
+        {"fps": 30, "gop": 2.5},
+        {"fps": 30, "poster": 2},
+        {"fps": 30, "poster": "first"},
+        {"fps": 30, "frame_axis": 1},
     ],
     ids=[
-        "bare array",
-        "list",
         "frames not an array",
         "float",
         "uint16",
         "4 channels",
-        "1 channel",
+        "2 channels",
         "single image",
         "no frames",
         "odd height",
         "odd width",
+        "1 channel with frames last read as frames first",
         "fps 0",
         "negative fps",
         "fps nan",
@@ -282,18 +307,80 @@ def test_read_past_end() -> None:
         "fps string",
         "fps bool",
         "fps too low",
+        "fps decimal nan",
+        "fps decimal snan",
+        "fps decimal inf",
+        "fps decimal too low",
+        "fps decimal too high",
         "crf",
         "crf 0 (lossless)",
         "fps below 1/1001",
         "gop 0",
         "gop float",
+        "poster out of range",
+        "poster string",
+        "frame axis 1",
     ],
 )
-def test_refuses(value: object) -> None:
-    with pytest.raises(dj.DataJointError, match="<mp4>"):
+def test_refuses(fields: dict[str, Any]) -> None:
+    """Refused when the Video is made, and by the codec, with the same message."""
+    defaults: dict[str, Any] = {"frames": ZEROS, "fps": 30}
+    fields = defaults | fields
+    with pytest.raises(dj.DataJointError, match="<mp4>") as made:
+        Video(**fields)
+    value = unchecked(Video, **fields)
+    with pytest.raises(dj.DataJointError, match="<mp4>") as validated:
         Mp4Codec().validate(value)
+    assert str(validated.value) == str(made.value)
     with pytest.raises(dj.DataJointError, match="<mp4>"):
-        encode_mp4(value)  # type: ignore[arg-type]
+        encode_mp4(value)
+
+
+def test_refuses_a_video_changed_after_it_was_made() -> None:
+    """The codec checks again on insert: an array can change shape in place."""
+    frames = np.zeros((2, 4, 4), np.uint8)
+    value = Video(frames, fps=30)
+    frames.shape = (2, 2, 8)
+    Mp4Codec().validate(value)
+    frames.shape = (4, 8)  # one image, no frame axis
+    with pytest.raises(dj.DataJointError, match="frames of shape"):
+        Mp4Codec().validate(value)
+    with pytest.raises(dj.DataJointError, match="frames of shape"):
+        encode_mp4(value)
+
+
+@pytest.mark.parametrize(
+    ("fps", "rate"),
+    [
+        (Decimal("29.970"), Fraction(2997, 100)),
+        (Decimal("29.97"), Fraction(2997, 100)),
+        (Decimal("23.976"), Fraction(2997, 125)),
+        (Decimal(30), Fraction(30)),
+        (Decimal("0.5"), Fraction(1, 2)),
+        (Decimal("29.97002997002997"), Fraction(30000, 1001)),
+    ],
+)
+def test_decimal_fps_is_exact(fps: Decimal, rate: Fraction) -> None:
+    from dj_mp4_codecs._values import _frame_rate  # noqa: PLC0415
+
+    assert _frame_rate(fps) == rate
+    mp4 = encode_mp4(Video(GRAY[:3], fps=fps))
+    with av.open(io.BytesIO(mp4)) as container:
+        assert container.streams.video[0].average_rate == rate
+
+
+def test_decimal_fps_too_finely_divided() -> None:
+    with pytest.raises(dj.DataJointError, match="denominator of at most 1001"):
+        Video(GRAY[:3], fps=Decimal("0.0011"))
+
+
+@pytest.mark.parametrize("frame_axis", [0, -1])
+def test_one_channel_is_gray(frame_axis: int) -> None:
+    frames = GRAY[:6, :, :, None]  # (t, h, w, 1)
+    if frame_axis == -1:
+        frames = np.moveaxis(frames, 0, -1)  # (h, w, 1, t)
+    mp4 = encode_mp4(Video(frames, fps=25, frame_axis=frame_axis))
+    assert packets_of(mp4) == packets_of(encode_mp4(Video(GRAY[:6], fps=25)))
 
 
 def test_encoder_errors_are_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:

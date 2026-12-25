@@ -39,7 +39,8 @@ H.264 is stored without re-encoding it, so it loses nothing more.
 - **Poster images**: optionally, one frame is stored as a PNG file next to the
   movie, and garbage collection removes it with the movie
 - **Strict input**: values the codec cannot write as given are refused with a
-  message saying why, never silently converted
+  message saying why, never silently converted, when the `Video` or `VideoFile`
+  is made
 - **Schema-addressed storage**: paths mirror the database structure
   (`{schema}/{table}/{pk}/{field}_{token}.mp4`)
 - **Automatic registration**: the codec is available after installation
@@ -128,7 +129,7 @@ Video(frames, fps, crf=18, gop=30, poster=None, frame_axis=0)
 | field        | meaning                                                                                |
 | ------------ | -------------------------------------------------------------------------------------- |
 | `frames`     | `uint8` array, (frames, height, width) for grayscale or (frames, height, width, 3) RGB |
-| `fps`        | frames per second: an `int`, `float`, or `fractions.Fraction`, 1/1001 to 1000          |
+| `fps`        | frames per second, 1/1001 to 1000: an `int`, `float`, `Decimal`, or `Fraction`         |
 | `crf`        | x264 constant rate factor, 1 to 51; lower is better quality and larger files           |
 | `gop`        | frames from one keyframe to the next, 1 to 600                                         |
 | `poster`     | `True` to store the first frame as a PNG poster, or the index of the frame to store    |
@@ -136,15 +137,33 @@ Video(frames, fps, crf=18, gop=30, poster=None, frame_axis=0)
 
 A float `fps` is read as the nearest fraction with a denominator of at most
 1001, so `29.97` is stored as 2997/100; give NTSC rates as
-`Fraction(30000, 1001)`.
+`Fraction(30000, 1001)`. A `decimal.Decimal` is read exactly, as a `Fraction`
+is, and then the same rule applies: `Decimal("29.970")` and `Decimal("29.97")`
+are 2997/100, and `Decimal("23.976")` is 2997/125, exactly the rate written, not
+the NTSC rate 24000/1001 a millionth away. These are accepted, not refused with
+a hint to use the NTSC fraction: a decimal rate is exactly a fraction the codec
+can store, and the float `29.97` was already stored as 2997/100. A `Decimal`
+that is not finite (`NaN`, `sNaN`, `Infinity`) is refused.
+
+**Grayscale with a channel axis.** A channel axis of length 1, as in (frames,
+height, width, 1), or (height, width, 1, frames) with `frame_axis=-1`, is
+grayscale: it is dropped, and the video is stored, described in the metadata,
+and fetched as (frames, height, width). Only 1 and 3 channels are accepted.
 
 **Frames on the last axis.** Some recordings come as (height, width, frames), or
-(height, width, 3, frames) for RGB. Pass `frame_axis=-1` for these two layouts;
-no others are accepted. The default stays frames first, and the codec does not
-guess: a (480, 640, 300) array is 480 frames of 640 × 300 pixels unless
-`frame_axis=-1` says otherwise. When an array is refused with the default and
-would be accepted with `frame_axis=-1`, the error message says so. Fetched
-videos are always frames first.
+(height, width, 3, frames) for RGB. Pass `frame_axis=-1` for these layouts, and
+(height, width, 1, frames); no others are accepted. The default stays frames
+first, and the codec does not guess: a (480, 640, 300) array is 480 frames of
+640 × 300 pixels unless `frame_axis=-1` says otherwise. When an array is refused
+with the default and would be accepted with `frame_axis=-1`, the error message
+says so. Fetched videos are always frames first.
+
+**Checked when made.** `Video(...)` checks its arguments when it is made, and
+raises the `DataJointError` that inserting it would: dtype, shape, frame axis,
+`fps`, `crf`, `gop`, and the poster index against the number of frames. These
+checks are cheap: they read the array's shape and dtype, not its values.
+`Mp4Codec.validate` runs them again on insert, since an array can be changed in
+place after the `Video` is made.
 
 #### Encoded files: `VideoFile`
 
@@ -161,11 +180,16 @@ VideoFile(
 ```
 
 `source` is a path (`str` or `os.PathLike`) or the file's bytes; the other
-fields are keyword-only. By default the file is **remuxed**: its coded H.264
-frames are copied into the codec's file format with PyAV, without decoding or
-re-encoding them, and the result is moved to fast start. The stored file decodes
-to exactly the frames the source decodes to; the tests check this, and that each
-frame's coded bytes are unchanged.
+fields are keyword-only. `VideoFile(...)` checks its arguments when it is made,
+as `Video` does: their types and ranges, that `crf` and `gop` come with
+`transcode=True`, and that a path is a file. It does not open the file: reading
+its streams and frames needs PyAV and, for a large file, time, so that is left
+to the insert, which refuses a source that cannot be stored before writing
+anything. By default the file is **remuxed**: its coded H.264 frames are copied
+into the codec's file format with PyAV, without decoding or re-encoding them,
+and the result is moved to fast start. The stored file decodes to exactly the
+frames the source decodes to; the tests check this, and that each frame's coded
+bytes are unchanged.
 
 A source can be remuxed when it is an MP4 or MOV file whose one video stream is
 H.264, 4:2:0 at 8 bits per sample (`yuv420p`, or `yuvj420p`, the same layout
@@ -220,13 +244,14 @@ source's timing (`retimed`).
 
 #### Refused values
 
-The codec raises `DataJointError`, and stores nothing, for:
+`Video` and `VideoFile` raise `DataJointError` when they are made, and the codec
+raises it on insert, storing nothing, for:
 
 - a bare array, or anything else that is not a `Video` or `VideoFile`
-- frames that are not `uint8`, not of shape (frames, height, width) or (frames,
-  height, width, 3) (or with `frame_axis=-1`, (height, width, frames) or
-  (height, width, 3, frames)), or that hold no frames; a `frame_axis` other than
-  0 or -1
+- frames that are not `uint8`, not of shape (frames, height, width), (frames,
+  height, width, 1), or (frames, height, width, 3) (or with `frame_axis=-1`,
+  (height, width, frames), (height, width, 1, frames), or (height, width, 3,
+  frames)), or that hold no frames; a `frame_axis` other than 0 or -1
 - an odd height or width (see below), in a `Video` or a `VideoFile`
 - a missing, non-numeric, non-finite, zero, negative, too low (below 1/1001), or
   too high `fps`, or one that no fraction with a denominator of at most 1001
@@ -238,9 +263,10 @@ The codec raises `DataJointError`, and stores nothing, for:
   counted, before any remuxing or transcoding
 - a `VideoFile` whose source is not a file or bytes, does not open as a video,
   or has no video stream or more than one
-- unless `transcode=True`: a `VideoFile` that is not H.264, not 4:2:0 at 8 bits,
-  not MP4 or MOV, does not start with a keyframe, has frames that its edit list
-  hides, or changes its picture size, chroma format, or bit depth partway
+- on insert, unless `transcode=True`: a `VideoFile` that is not H.264, not 4:2:0
+  at 8 bits, not MP4 or MOV, does not start with a keyframe, has frames that its
+  edit list hides, or changes its picture size, chroma format, or bit depth
+  partway
 - a `VideoFile` with other streams, unless `drop_streams=True`
 - a `VideoFile` with frames without timestamps or with repeated timestamps, or,
   without `fps`, with timestamps that are not evenly spaced

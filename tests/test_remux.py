@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import io
+from decimal import Decimal
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import av
 import datajoint as dj
@@ -25,6 +26,7 @@ from .media import (
     pattern,
     psnr,
     stbl,
+    unchecked,
     with_cover_art,
 )
 
@@ -271,34 +273,58 @@ def test_transcode(source: bytes) -> None:
     assert b"ctts" not in table
 
 
+SOURCE = movie()
+
+
 @pytest.mark.parametrize(
-    ("value", "message"),
+    ("fields", "message"),
     [
-        (VideoFile(movie(), crf=20), r"apply only with transcode=True"),
-        (VideoFile(movie(), gop=20), r"apply only with transcode=True"),
-        (VideoFile(movie(), transcode=True, crf=0), r"crf"),
-        (VideoFile(movie(), fps=0), r"fps"),
-        (VideoFile(movie(), transcode=1), r"transcode as True or False"),  # type: ignore[arg-type]
-        (VideoFile(b""), r"source is empty"),
-        (VideoFile("/nonexistent/clip.mp4"), r"is not a file"),
-        (VideoFile(123), r"as a path or bytes"),  # type: ignore[arg-type]
-        (VideoFile(movie(), poster="first"), r"poster"),  # type: ignore[arg-type]
+        ({"crf": 20}, r"apply only with transcode=True"),
+        ({"gop": 20}, r"apply only with transcode=True"),
+        ({"transcode": True, "crf": 0}, r"crf"),
+        ({"transcode": True, "gop": 601}, r"gop"),
+        ({"fps": 0}, r"fps"),
+        ({"fps": Decimal("NaN")}, r"fps"),
+        ({"transcode": 1}, r"transcode as True or False"),
+        ({"drop_streams": "yes"}, r"drop_streams as True or False"),
+        ({"source": b""}, r"source is empty"),
+        ({"source": "/nonexistent/clip.mp4"}, r"is not a file"),
+        ({"source": 123}, r"as a path or bytes"),
+        ({"poster": "first"}, r"poster"),
     ],
     ids=[
         "crf",
         "gop",
         "crf 0",
+        "gop too long",
         "fps 0",
+        "fps decimal nan",
         "transcode int",
+        "drop_streams str",
         "empty",
         "missing",
         "int",
         "poster",
     ],
 )
-def test_option_refusals(value: VideoFile, message: str) -> None:
-    with pytest.raises(dj.DataJointError, match=message):
+def test_option_refusals(fields: dict[str, Any], message: str) -> None:
+    """Refused when the VideoFile is made, and by the codec, with the same message."""
+    defaults: dict[str, Any] = {"source": SOURCE}
+    fields = defaults | fields
+    with pytest.raises(dj.DataJointError, match=message) as made:
+        VideoFile(**fields)
+    value = unchecked(VideoFile, **fields)
+    with pytest.raises(dj.DataJointError, match=message) as validated:
         Mp4Codec().validate(value)
+    assert str(validated.value) == str(made.value)
+
+
+def test_contents_are_read_on_insert() -> None:
+    """Made without reading the file: what is in it is checked on insert."""
+    value = VideoFile(movie(codec="mpeg4"))
+    Mp4Codec().validate(value)
+    with pytest.raises(dj.DataJointError, match=r"stores H\.264 video, got mpeg4"):
+        encode_mp4(value)
 
 
 def test_one_frame_file() -> None:
