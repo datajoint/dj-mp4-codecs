@@ -33,9 +33,9 @@ H.264 is stored without re-encoding it, so it loses nothing more.
   to
 - **Lazy loading**: shape, dtype, and frame rate are known without downloading
   the file, or installing PyAV
-- **Random access**: `ref[i]` and `ref[a:b]` decode fewer than one keyframe
-  interval of frames they do not return, B-frames or not; on remote stores only
-  the byte ranges needed are read
+- **Random access**: `ref[i]` and `ref[a:b]` decode from the nearest keyframe
+  that gives the frames asked for, not from the start of the file; on remote
+  stores only the byte ranges needed are read
 - **Poster images**: optionally, one frame is stored as a PNG file next to the
   movie, and garbage collection removes it with the movie
 - **The stored file, without PyAV**: `ref.file_size`, `ref.read_head()`,
@@ -47,7 +47,7 @@ H.264 is stored without re-encoding it, so it loses nothing more.
   message saying why, never silently converted, when the `Video` or `VideoFile`
   is made
 - **Schema-addressed storage**: paths mirror the database structure
-  (`{schema}/{table}/{pk}/{field}_{token}.mp4`)
+  (`_schema/{schema}/{table}/{pk}/{field}_{token}.mp4`)
 - **Automatic registration**: the codec is available after installation
 
 ## Installation
@@ -64,6 +64,9 @@ Without the extra (`pip install dj-mp4-codecs`), the package still imports and
 registers `<mp4@>`: tables declare, rows fetch, and an `Mp4Ref` gives the shape,
 dtype, frame rate, and other stored metadata, and `check_mp4` works. Inserting
 or decoding frames then raises `ImportError`, saying to install the extra.
+
+A store in S3 also needs DataJoint's `s3` extra:
+`pip install 'dj-mp4-codecs[av]' 'datajoint[s3]'`.
 
 ## Quick Start
 
@@ -103,14 +106,18 @@ Configure your object storage in DataJoint:
 
 ```python
 dj.config["stores"] = {
+    "default": "mystore",
     "mystore": {
         "protocol": "s3",
         "endpoint": "s3.amazonaws.com",
         "bucket": "my-bucket",
         "location": "datajoint",
-    }
+    },
 }
 ```
+
+`<mp4@>` uses the default store, and `<mp4@mystore>` a named one. Files go under
+the store's `schema_prefix`, which is `_schema` unless the store sets another.
 
 ## Codecs
 
@@ -203,7 +210,11 @@ Its profile, color tags, keyframe positions, and B-frames are kept as they are.
 The picture format must not change partway: every sequence parameter set in the
 stream's packets must give the size, chroma format, and bit depth of the one in
 the file's `avcC` box, as a file joined from parts encoded at different sizes
-would not. An attached picture (cover art) does not count as a video stream.
+would not. If the encoding parameters (the sequence or picture parameter sets)
+change partway, as in a file joined from parts encoded with different settings,
+every later keyframe must repeat the new ones; otherwise a read from that
+keyframe would decode wrong pictures, and the file is refused. An attached
+picture (cover art) does not count as a video stream.
 
 | field          | meaning                                                                                                           |
 | -------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -240,7 +251,9 @@ decoded, converted to RGB, and encoded with the codec's own settings (`crf`,
 `gop`, High profile, no B-frames), as a `Video` would be. Decoded frames are
 then close to the source's, not equal to them. `transcode=True` always
 re-encodes, also a source that could be remuxed. It does not change the size: an
-odd height or width is refused even then.
+odd height or width is refused even then. Frames are stored as they are coded: a
+rotation or a pixel aspect ratio that the source only asks players to apply, as
+phones record for upright videos, is not carried over. A remux keeps both.
 
 The stored metadata records which of these happened (`provenance`: `"encode"`,
 `"remux"`, or `"transcode"`), whether the stored coded frames are the inserted
@@ -291,8 +304,8 @@ from the end), the codec also stores that frame as a PNG image at the movie's
 path with `.png` for `.mp4`:
 
 ```
-my_schema/recording/recording_id=1/movie_x8f2a1.mp4
-my_schema/recording/recording_id=1/movie_x8f2a1.png
+_schema/my_schema/recording/recording_id=1/movie_x8f2a1.mp4
+_schema/my_schema/recording/recording_id=1/movie_x8f2a1.png
 ```
 
 The image is the frame as the stored movie decodes it, gray (8-bit grayscale)
@@ -382,7 +395,7 @@ The database column holds JSON:
 
 ```json
 {
-  "path": "my_schema/recording/recording_id=1/movie_x8f2a1.mp4",
+  "path": "_schema/my_schema/recording/recording_id=1/movie_x8f2a1.mp4",
   "store": "mystore",
   "size": 1843621,
   "dtype": "uint8",
@@ -397,7 +410,7 @@ The database column holds JSON:
   "provenance": "encode",
   "lossless": false,
   "retimed": false,
-  "poster": "my_schema/recording/recording_id=1/movie_x8f2a1.png",
+  "poster": "_schema/my_schema/recording/recording_id=1/movie_x8f2a1.png",
   "poster_frame": 0
 }
 ```
@@ -608,8 +621,9 @@ Remuxed files keep the source's profile (any 8-bit 4:2:0 H.264 profile, such as
 Baseline, Main, or High), color tags, keyframe positions, and B-frames.
 
 Invariants 1 to 7 are what browsers need to play the file natively; invariant 9
-bounds a random read of an encoded file to decoding at most `gop` frames, and
-`gop` in the metadata bounds it for a remuxed file.
+bounds a read of one frame of an encoded file to decoding at most `gop` frames.
+For a remuxed file, `gop` in the metadata is a guide, not a bound: B-frames and
+intra refresh can need some frames, or a keyframe interval, more.
 
 ## Known issues
 
@@ -626,8 +640,8 @@ files at schema-addressed paths, such as `<npy@>` and `<mp4@>`:
   as a remux, so a grayscale video is then fetched as RGB
   ([datajoint-python#1846](https://github.com/datajoint/datajoint-python/issues/1846)).
 - **`update1` stores the file outside the row's folder.** The new file goes to
-  `{schema}/{table}/{field}_{token}.mp4`, without the primary key. It is read
-  and garbage-collected as usual, but is not where the row's key says
+  `_schema/{schema}/{table}/{field}_{token}.mp4`, without the primary key. It is
+  read and garbage-collected as usual, but is not where the row's key says
   ([datajoint-python#1843](https://github.com/datajoint/datajoint-python/issues/1843)).
 
 ## Development
@@ -674,7 +688,8 @@ Contributions are welcome! Please:
 
 ## License
 
-Apache License 2.0. Copyright 2026 DataJoint Inc. See [LICENSE](LICENSE) for
+Apache License 2.0. Copyright 2026 DataJoint Inc. See
+[LICENSE](https://github.com/datajoint/dj-mp4-codecs/blob/main/LICENSE) for
 details.
 
 PyAV's binary wheels bundle FFmpeg with the x264 encoder, which is licensed
