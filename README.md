@@ -337,15 +337,16 @@ return one `Mp4Ref` per row and decode nothing. With DataJoint 2.3,
 values into a NumPy array, and NumPy reads each `Mp4Ref`, as it reads any
 `NpyRef`, as an array: every video is downloaded and decoded. `fetch("movie")`
 and `to_arrays("movie")` then stack videos of one shape into one (rows, frames,
-height, width[, 3]) array. Use `to_dicts()` to keep the references lazy.
+height, width[, 3]) array. Use `to_dicts()` to keep the references lazy. This is
+[datajoint-python#1847](https://github.com/datajoint/datajoint-python/issues/1847).
 
 Grayscale videos are returned as (frames, height, width) from the luma plane,
 RGB and remuxed videos as (frames, height, width, 3). Values are `uint8`.
 
 **The stored file.** `file_size`, `read_head`, `open`, and `check` do not need
-PyAV. `file_size` comes from the metadata's `size`; for rows written by earlier
-versions, which lack it, the store is asked once and the answer kept on the
-reference (not written to the metadata). `size_recorded` says which: it is
+PyAV. `file_size` comes from the metadata's `size`; for rows written before
+version 0.1.0, which can lack it, the store is asked once and the answer kept on
+the reference (not written to the metadata). `size_recorded` says which: it is
 `False` when the metadata lacks `size`. `ref.size` and `ref.nbytes` keep their
 meaning from `NpyRef` and NumPy: the number of decoded values and their bytes.
 `read_head` reads a byte range on stores whose file system can (S3, local
@@ -419,11 +420,12 @@ reads, and `fps`, the same rate as a float, for queries in SQL. In Python the
 rate is `fps` throughout: `Video(fps=...)`, `VideoFile(fps=...)`, and `ref.fps`,
 always an exact `Fraction`; `ref.rate` is the same `Fraction`, named after the
 metadata key. `ref.metadata` returns a copy of this JSON as it is stored: keys
-an earlier version did not write are absent from it, not filled in.
+that were not written are absent from it, not filled in.
 
-Metadata written by earlier versions lacks `size`, `provenance`, `lossless`,
-`retimed`, and `poster`; `Mp4Ref` reads it as an encoded video, not retimed,
-without a poster, and asks the store for the file's size when it is needed.
+Metadata written by development versions before 0.1.0 can lack `size`,
+`provenance`, `lossless`, `retimed`, and `poster`; `Mp4Ref` reads it as an
+encoded video, not retimed, without a poster, and asks the store for the file's
+size when it is needed.
 
 #### Quality
 
@@ -479,8 +481,8 @@ prediction for any recording; measure your own with `ref.compare`. They were
 measured on synthetic 8-bit gray videos of 120 frames at 30 fps, `crf` 18,
 keyframes every 30 frames, decoded with PyAV (noise: uniform random values;
 smooth: a moving sine wave; smooth+noise: the wave plus Gaussian noise of
-standard deviation 6), with x264's default `ipratio` (1.4, as earlier versions
-encoded) and with 1.0:
+standard deviation 6), with x264's default `ipratio` (1.4) and with 1.0, which
+the codec uses:
 
 | content      | size    | `ipratio` | PSNR min / mean / max, dB | keyframes − others, dB | peak error min / mean / max | file, KiB |
 | ------------ | ------- | --------- | ------------------------- | ---------------------- | --------------------------- | --------- |
@@ -608,6 +610,25 @@ Baseline, Main, or High), color tags, keyframe positions, and B-frames.
 Invariants 1 to 7 are what browsers need to play the file natively; invariant 9
 bounds a random read of an encoded file to decoding at most `gop` frames, and
 `gop` in the metadata bounds it for a remuxed file.
+
+## Known issues
+
+These are in DataJoint, up to version 2.3.7, and affect every codec that stores
+files at schema-addressed paths, such as `<npy@>` and `<mp4@>`:
+
+- **Copying rows with `insert` from a query shares the file.**
+  `Copy.insert(Source.proj(...))` copies the reference, not the video, so both
+  rows point to the source row's file. If the tables are in different schemas,
+  deleting the source row and then collecting garbage in its schema deletes the
+  file that the copy still needs. To give the copy its own file, fetch the
+  reference and insert `VideoFile(data)`, where `data` is the bytes read from
+  `ref.open()`. The coded frames are copied unchanged, but the copy is recorded
+  as a remux, so a grayscale video is then fetched as RGB
+  ([datajoint-python#1846](https://github.com/datajoint/datajoint-python/issues/1846)).
+- **`update1` stores the file outside the row's folder.** The new file goes to
+  `{schema}/{table}/{field}_{token}.mp4`, without the primary key. It is read
+  and garbage-collected as usual, but is not where the row's key says
+  ([datajoint-python#1843](https://github.com/datajoint/datajoint-python/issues/1843)).
 
 ## Development
 
