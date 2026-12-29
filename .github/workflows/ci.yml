@@ -61,6 +61,10 @@ jobs:
       matrix:
         python-version: ["3.10", "3.14"]
         runs-on: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+    env:
+      # uv takes the version in .python-version over the one setup-python
+      # installs, so without this every job tests the same Python.
+      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,6 +81,12 @@ jobs:
 
       - name: Install package
         run: uv sync
+
+      - name: Check the Python version
+        run: >-
+          uv run python -c "import sys; found = '%d.%d' % sys.version_info[:2];
+          sys.exit(found != '${{ matrix.python-version }}' and 'Python ' +
+          found)"
 
       - name: Test package
         run: >-
