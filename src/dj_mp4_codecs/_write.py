@@ -7,7 +7,7 @@ import itertools
 import math
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from datajoint import DataJointError
 
-from ._format import Mp4FormatError, _check_leading, _parse_sps
+from ._format import Mp4FormatError, _Bits, _check_leading, _parse_sps
 from ._values import (
     _REMUX_PIX_FMTS,
     _X264_PARAMS,
@@ -219,7 +219,8 @@ class _Probe:
 def _open_source(av: ModuleType, source: Any) -> Any:
     if isinstance(source, (bytes, bytearray, memoryview)):
         return av.open(io.BytesIO(bytes(source)), "r")
-    return av.open(os.fspath(source), "r")
+    # absolute, as FFmpeg reads "12:30.mp4" as a protocol named 12
+    return av.open(str(Path(os.fspath(source)).absolute()), "r")
 
 
 def _transcode_hint(value: VideoFile) -> str:
@@ -284,7 +285,7 @@ def _probe(av: ModuleType, value: VideoFile) -> _Probe:
             )
             raise DataJointError(msg)
         time_base = stream.time_base
-        extradata = bytes(context.extradata or b"")
+        in_band = _InBand(bytes(context.extradata or b""), (width, height), hint)
         pts: list[int] = []
         keys: list[bool] = []
         durations: list[int] = []
@@ -300,7 +301,7 @@ def _probe(av: ModuleType, value: VideoFile) -> _Probe:
             durations.append(packet.duration or 0)
             discard = discard or packet.is_discard
             if not value.transcode:
-                _check_in_band(packet, extradata, (width, height), hint)
+                in_band.check(packet)
         profile = (context.profile or "unknown").lower()
     if not pts:
         msg = "<mp4> the video file holds no frames"
@@ -351,51 +352,115 @@ def _attached_picture(av: ModuleType, stream: Any) -> bool:
     return bool(stream.disposition & flag)
 
 
-def _nal_length_size(extradata: bytes) -> int:
-    """The bytes before each NAL unit in a packet, from the ``avcC`` record."""
-    return (extradata[4] & 3) + 1 if len(extradata) > 4 and extradata[0] == 1 else 4
+_SPS, _PPS = 7, 8  # NAL unit types: sequence and picture parameter sets
 
 
-def _check_in_band(
-    packet: Any, extradata: bytes, size: tuple[int, int], hint: str
-) -> None:
+def _configuration_sets(extradata: bytes) -> list[bytes]:
+    """The parameter sets in an ``avcC`` record, or none if it is not one."""
+    sets: list[bytes] = []
+    if len(extradata) < 7 or extradata[0] != 1:
+        return sets
+    pos = 5
+    for mask in (0x1F, 0xFF):  # the SPS count has 5 bits, the PPS count 8
+        if pos >= len(extradata):
+            break
+        count = extradata[pos] & mask
+        pos += 1
+        for _ in range(count):
+            end = pos + 2 + int.from_bytes(extradata[pos : pos + 2], "big")
+            sets.append(extradata[pos + 2 : end])
+            pos = end
+    return sets
+
+
+def _set_id(nal: bytes) -> tuple[int, int]:
+    """The NAL unit type of a parameter set, and its id among those of its type."""
+    kind = nal[0] & 0x1F
+    bits = _Bits(nal[1:])
+    if kind == _SPS:
+        bits.u(24)  # profile, constraint flags, level
+    return kind, bits.exp_golomb()
+
+
+@dataclass
+class _InBand:
     """
-    Refuse a packet that changes the stream's picture format.
+    Refuses packets that change the stream in a way the stored file cannot show.
 
     The stored file has one sample entry, from the source's ``avcC``, and its
-    metadata the size that gives. A sequence parameter set (SPS) in the
-    packets, or new decoder configuration in the packet's side data, can
-    change size, chroma format, or bit depth partway, as a file joined from
-    differently encoded parts does; such a file is refused. PyAV reads packet
-    side data from version 16; on PyAV 15 only the SPS check runs.
+    metadata the size that gives. Parameter sets in the packets (sequence, SPS,
+    and picture, PPS), or new decoder configuration in a packet's side data,
+    can change them partway, as in a file joined from differently encoded
+    parts. Two such changes are refused:
+
+    - of the size, chroma format, or bit depth;
+    - of any parameter set, if a later keyframe does not carry the new ones.
+      A read that starts at that keyframe has only the ``avcC``'s sets, and
+      decodes wrong pictures with them, often without an error.
     """
-    has_sidedata = getattr(packet, "has_sidedata", None)  # PyAV 16 and later
-    if has_sidedata is not None and has_sidedata("new_extradata"):
-        new = bytes(packet.get_sidedata("new_extradata"))
-        if new and new != extradata:
-            msg = f"<mp4> the video changes its decoder configuration partway{hint}"
-            raise DataJointError(msg)
-    data = bytes(packet)
-    length = _nal_length_size(extradata)
-    pos = 0
-    while pos + length < len(data):
-        end = pos + length + int.from_bytes(data[pos : pos + length], "big")
-        pos += length
-        if end > len(data):
-            return  # not length-prefixed NAL units; the decoder will say more
-        if end > pos and data[pos] & 0x1F == 7:  # a sequence parameter set
-            try:
-                sps = _parse_sps(data[pos:end])
-            except Mp4FormatError as error:
-                msg = f"<mp4> a sequence parameter set in the video: {error}{hint}"
-                raise DataJointError(msg) from error
-            if sps != size:
+
+    extradata: bytes
+    size: tuple[int, int]
+    hint: str
+    stored: dict[tuple[int, int], bytes] = field(init=False)  # in the avcC
+    active: dict[tuple[int, int], bytes] = field(init=False)  # at this packet
+
+    def __post_init__(self) -> None:
+        try:
+            sets = _configuration_sets(self.extradata)
+            self.stored = {_set_id(nal): nal for nal in sets if nal}
+        except Mp4FormatError as error:
+            msg = f"<mp4> a parameter set in the video: {error}{self.hint}"
+            raise DataJointError(msg) from error
+        self.active = dict(self.stored)
+
+    def check(self, packet: Any) -> None:
+        """Take the next packet, in decode order, or raise."""
+        if packet.has_sidedata("new_extradata"):
+            new = bytes(packet.get_sidedata("new_extradata"))
+            if new and new != self.extradata:
                 msg = (
-                    f"<mp4> the video changes size partway, from {size[1]} x "
-                    f"{size[0]} to {sps[1]} x {sps[0]} (height x width){hint}"
+                    "<mp4> the video changes its decoder configuration "
+                    f"partway{self.hint}"
                 )
                 raise DataJointError(msg)
-        pos = end
+        carried: dict[tuple[int, int], bytes] = {}
+        for nal in self._parameter_sets(bytes(packet)):
+            try:
+                size = _parse_sps(nal) if nal[0] & 0x1F == _SPS else self.size
+                carried[_set_id(nal)] = nal
+            except Mp4FormatError as error:
+                msg = f"<mp4> a parameter set in the video: {error}{self.hint}"
+                raise DataJointError(msg) from error
+            if size != self.size:
+                msg = (
+                    f"<mp4> the video changes size partway, from {self.size[1]} x "
+                    f"{self.size[0]} to {size[1]} x {size[0]} (height x width)"
+                    f"{self.hint}"
+                )
+                raise DataJointError(msg)
+        self.active.update(carried)
+        if packet.is_keyframe and self.active != {**self.stored, **carried}:
+            msg = (
+                "<mp4> the video changes its encoding parameters partway, and a "
+                "later keyframe does not repeat them, so frames after it could "
+                f"not be read without decoding from the start{self.hint}"
+            )
+            raise DataJointError(msg)
+
+    def _parameter_sets(self, data: bytes) -> Iterator[bytes]:
+        """The SPS and PPS NAL units in a packet's data."""
+        # the avcC says how many bytes give each NAL unit's length
+        known = len(self.extradata) > 4 and self.extradata[0] == 1
+        length = (self.extradata[4] & 3) + 1 if known else 4
+        pos = 0
+        while pos + length < len(data):
+            start = pos + length
+            pos = start + int.from_bytes(data[pos:start], "big")
+            if pos > len(data):
+                return  # not length-prefixed NAL units; the decoder will say more
+            if pos > start and data[start] & 0x1F in (_SPS, _PPS):
+                yield data[start:pos]
 
 
 def _source_rate(
@@ -539,8 +604,9 @@ def _longest_gop(keyframes: list[int], count: int) -> int:
 
 def _transcode(av: ModuleType, value: VideoFile, probe: _Probe, path: Path) -> _Written:
     """Decode the source and encode its frames as :class:`Video` frames are."""
-    crf = DEFAULT_CRF if value.crf is None else value.crf
-    gop = DEFAULT_GOP if value.gop is None else value.gop
+    # plain ints: NumPy's do not serialize to JSON
+    crf = DEFAULT_CRF if value.crf is None else int(value.crf)
+    gop = DEFAULT_GOP if value.gop is None else int(value.gop)
 
     def images() -> Iterator[npt.NDArray[np.uint8]]:
         with _open_source(av, value.source) as source:

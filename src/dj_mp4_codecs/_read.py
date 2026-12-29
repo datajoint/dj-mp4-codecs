@@ -32,7 +32,8 @@ def read_frames(
     Seeks to the keyframe at or before ``start`` and decodes from there, so a
     read decodes at most a keyframe interval of frames it does not return. It
     checks where the seek landed: if the keyframe found comes after ``start``,
-    as can happen with B-frames, it seeks further back. Frames are placed by
+    as can happen with B-frames, or frame ``start`` does not decode from it, as
+    can happen with intra refresh, it seeks further back. Frames are placed by
     their presentation timestamps, so B-frames and long keyframe intervals
     read correctly.
 
@@ -101,11 +102,12 @@ def _decode_range(
             for frame in packet.decode():
                 at = index(frame.pts)
                 # frames shown before the keyframe (open GOPs) lack references
-                if at < max(start, keyframe):
-                    continue
-                if at >= stop:
+                if max(start, keyframe) <= at < stop:
+                    found[at] = frame.to_ndarray(format="gray" if gray else "rgb24")
+                if at >= stop - 1 and start in found:
                     return [found[i] for i in sorted(found)]
-                found[at] = frame.to_ndarray(format="gray" if gray else "rgb24")
-        if keyframe is None or keyframe <= start or target <= 0:
+        # With intra refresh, a keyframe is only a point from which pictures
+        # recover, so the first frames after it may not decode from it.
+        if keyframe is None or start in found or target <= 0:
             return [found[i] for i in sorted(found)]
         target, back = min(target, keyframe) - back, 2 * back

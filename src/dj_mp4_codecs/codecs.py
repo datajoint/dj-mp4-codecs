@@ -95,7 +95,7 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
         """
         Whether the metadata records the stored file's ``size``.
 
-        False for rows written by earlier versions; :attr:`file_size` then
+        False for rows written before 0.1.0; :attr:`file_size` then
         asks the store.
         """
         return self._meta.get("size") is not None
@@ -195,7 +195,7 @@ class Mp4Ref(NpyRef):  # type: ignore[misc]
         The length of the stored MP4 file, in bytes.
 
         From the metadata's ``size``, recorded on insert; for metadata
-        written by earlier versions, which lacks it, the store is asked once
+        written before 0.1.0, which can lack it, the store is asked once
         and the answer kept on the reference.
         """
         size = self._meta.get("size")
