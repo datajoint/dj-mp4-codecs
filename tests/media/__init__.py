@@ -120,12 +120,14 @@ def movie(
     pts: list[int] | None = None,
     time_base: Fraction | None = None,
     timescale: int | None = None,
+    x264: str = "",
 ) -> bytes:
     """
     An encoded synthetic movie, as bytes.
 
     ``pts`` gives each frame's timestamp in ``time_base`` units (default: one
-    per frame at ``rate``), to make variable frame rates.
+    per frame at ``rate``), to make variable frame rates. ``x264`` adds
+    parameters for the encoder.
     """
     rate = Fraction(rate)
     frames = pattern(count, height, width)
@@ -156,6 +158,8 @@ def movie(
                         params += ":b-adapt=0"
                     if open_gop:
                         params += ":open-gop=1"
+                    if x264:
+                        params += f":{x264}"
                     context.options = {"x264-params": params}
                 elif codec == "libx265":
                     context.options = {"x265-params": "log-level=none"}
@@ -180,6 +184,38 @@ def movie(
                 chunk.pts = 0
                 container.mux(sound.encode(chunk))
                 container.mux(sound.encode())
+        return path.read_bytes()
+
+
+def bt709_patch(rgb: tuple[int, int, int]) -> bytes:
+    """
+    A movie of one flat color in BT.709 limited range, tagged as such.
+
+    The samples come from the standard's equations, not from FFmpeg's scaler.
+    """
+    r, g, b = (v / 255 for v in rgb)
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    cb, cr = (b - luma) / 1.8556, (r - luma) / 1.5748
+    planes = np.zeros((48, 48), np.uint8)  # yuv420p of 32 x 48, planes stacked
+    planes[:32] = round(16 + 219 * luma)
+    planes[32:40] = round(128 + 224 * cb)
+    planes[40:] = round(128 + 224 * cr)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "patch.mp4"
+        container: Any
+        with av.open(str(path), "w", format="mp4") as container:
+            stream = container.add_stream("libx264", rate=30)
+            context = stream.codec_context
+            context.width, context.height, context.pix_fmt = 48, 32, "yuv420p"
+            context.options = {
+                "crf": "1",
+                "x264-params": "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            }
+            for i in range(3):
+                frame = av.VideoFrame.from_ndarray(planes, format="yuv420p")
+                frame.pts = i
+                container.mux(stream.encode(frame))
+            container.mux(stream.encode())
         return path.read_bytes()
 
 
@@ -246,6 +282,44 @@ def joined(*parts: bytes) -> bytes:
                     continue
                 packet.stream = target
                 container.mux(packet)
+        return path.read_bytes()
+
+
+def without_late_parameter_sets(mp4: bytes, keep: int) -> bytes:
+    """``mp4`` without the parameter sets in its packets, but for packet ``keep``'s."""
+
+    def strip(data: bytes) -> bytes:
+        out, pos = b"", 0
+        while pos < len(data):
+            end = pos + 4 + int.from_bytes(data[pos : pos + 4], "big")
+            if data[pos + 4] & 0x1F not in (7, 8):
+                out += data[pos:end]
+            pos = end
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "stripped.mp4"
+        container: Any
+        with (
+            av.open(io.BytesIO(mp4), "r") as source,
+            av.open(str(path), "w", format="mp4") as container,
+        ):
+            stream = source.streams.video[0]
+            target = container.add_stream_from_template(stream)
+            index = 0
+            for original in source.demux(stream):
+                if original.dts is None:
+                    continue
+                packet: Any = original
+                if index != keep:
+                    packet = av.Packet(strip(bytes(original)))
+                    packet.pts, packet.dts = original.pts, original.dts
+                    packet.duration = original.duration
+                    packet.time_base = original.time_base
+                    packet.is_keyframe = original.is_keyframe
+                packet.stream = target
+                container.mux(packet)
+                index += 1
         return path.read_bytes()
 
 

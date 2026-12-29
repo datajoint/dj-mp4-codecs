@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import io
+import json
+import sys
+import tempfile
 from decimal import Decimal
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import av
 import datajoint as dj
 import numpy as np
 import pytest
 
-from dj_mp4_codecs import Mp4Codec, VideoFile, check_mp4, encode_mp4
+from dj_mp4_codecs import Mp4Codec, VideoFile, check_mp4, encode_mp4, read_frames
 
 from .media import (
     b_frames,
+    bt709_patch,
     decode_all,
     full_box_table,
     hevc_movie,
@@ -29,10 +34,8 @@ from .media import (
     stbl,
     unchecked,
     with_cover_art,
+    without_late_parameter_sets,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _rate(mp4: bytes) -> Fraction:
@@ -207,23 +210,104 @@ def test_size_change_partway_refused() -> None:
 
 
 def test_new_decoder_configuration_partway_refused() -> None:
-    from dj_mp4_codecs._write import _check_in_band  # noqa: PLC0415
+    from dj_mp4_codecs._write import _InBand  # noqa: PLC0415
 
     class Packet:
         """A packet whose side data replaces the decoder configuration."""
+
+        is_keyframe = True
 
         def has_sidedata(self, kind: str) -> bool:
             return kind == "new_extradata"
 
         def get_sidedata(self, _: str) -> bytes:
-            return b"\x01new configuration"
+            return b"\x00new configuration"
 
         def __bytes__(self) -> bytes:
             return b""
 
-    _check_in_band(Packet(), b"\x01new configuration", (48, 32), "")
+    _InBand(b"\x00new configuration", (48, 32), "").check(Packet())
     with pytest.raises(dj.DataJointError, match="decoder configuration partway"):
-        _check_in_band(Packet(), b"\x01old configuration", (48, 32), "")
+        _InBand(b"\x00old configuration", (48, 32), "").check(Packet())
+
+
+def _joined_parts(second: str, *, open_gop: bool) -> bytes:
+    """Two parts of 36 frames, the second with its own x264 parameters, joined."""
+
+    def part(first: int, x264: str) -> bytes:
+        return movie(
+            36,
+            fmt="mpegts",
+            faststart=False,
+            # from 8 on, so that B-frames give no negative dts to shift away
+            pts=list(range(first + 8, first + 44)),
+            bframes=2,
+            open_gop=open_gop,
+            x264=x264,
+        )
+
+    return joined(part(0, "qp=18"), part(36, second))
+
+
+@pytest.mark.parametrize("second", ["qp=35", "qp=18:chroma-qp-offset=6"])
+def test_parameter_change_that_keyframes_do_not_repeat_refused(second: str) -> None:
+    """
+    A read from such a keyframe would decode with the first part's parameters.
+
+    MPEG-TS repeats the parameter sets at every keyframe, so they are removed
+    from the second part's later ones, as MP4 files joined without re-encoding
+    have them.
+    """
+    source = _joined_parts(second, open_gop=True)
+    assert b_frames(source) > 0
+    stripped = without_late_parameter_sets(source, keep=36)
+    np.testing.assert_array_equal(decode_all(stripped), decode_all(source))
+    with pytest.raises(
+        dj.DataJointError,
+        match=r"changes its encoding parameters partway.*transcode=True",
+    ):
+        encode_mp4(VideoFile(stripped))
+    stored = encode_mp4(VideoFile(stripped, transcode=True))
+    assert decode_all(stored).shape == (72, 32, 48, 3)
+
+
+@pytest.mark.parametrize("open_gop", [False, True])
+def test_parameter_change_that_keyframes_repeat_reads_back(open_gop: bool) -> None:
+    source = _joined_parts("qp=35", open_gop=open_gop)
+    stored = encode_mp4(VideoFile(source))
+    full = decode_all(source)
+    for index in range(len(full)):
+        image = read_frames(stored, index, index + 1, fps=30, gray=False)
+        np.testing.assert_array_equal(image[0], full[index], err_msg=str(index))
+
+
+@pytest.mark.parametrize("rgb", [(255, 0, 0), (0, 255, 0), (200, 100, 50)])
+def test_bt709_colors(rgb: tuple[int, int, int]) -> None:
+    """HD video is BT.709; read as BT.601, its red (255, 0, 0) is (231, 0, 1)."""
+    source = bt709_patch(rgb)
+    remuxed = encode_mp4(VideoFile(source))
+    transcoded = encode_mp4(VideoFile(source, transcode=True, crf=1))
+    for stored in (remuxed, transcoded):
+        image = read_frames(stored, 1, 2, fps=30, gray=False)[0]
+        assert np.abs(image.astype(int) - rgb).max() <= 5
+
+
+def test_numpy_encoder_options_serialize() -> None:
+    from dj_mp4_codecs._write import _write  # noqa: PLC0415
+
+    value = VideoFile(movie(), transcode=True, crf=np.int64(20), gop=np.int64(5))  # type: ignore[arg-type]
+    with tempfile.TemporaryDirectory() as tmp:
+        written = _write(value, Path(tmp) / "movie.mp4")
+    assert json.loads(json.dumps([written.crf, written.gop])) == [20, 5]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows refuses the name")
+def test_relative_path_with_a_colon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("2024-01-01T12:30:00.mp4").write_bytes(movie())
+    assert packets(encode_mp4(VideoFile("2024-01-01T12:30:00.mp4"))) == packets(movie())
 
 
 def test_odd_size_refused_even_when_transcoding() -> None:

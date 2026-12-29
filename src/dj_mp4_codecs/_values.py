@@ -202,7 +202,9 @@ def _frame_rate(fps: Any) -> Fraction:
     if isinstance(fps, bool) or not isinstance(fps, (int, float, Fraction)):
         msg = f"<mp4> needs fps as a number of frames per second, got {given!r}"
         raise DataJointError(msg)
-    if not math.isfinite(fps) or not MIN_FPS <= fps <= MAX_FPS:
+    # the float nearest 1/1001 is a little less than 1/1001
+    slowest = float(MIN_FPS) if isinstance(fps, float) else MIN_FPS
+    if not math.isfinite(fps) or not slowest <= fps <= MAX_FPS:
         raise DataJointError(out_of_range)
     exact = Fraction(fps)
     rate = exact.limit_denominator(1001)

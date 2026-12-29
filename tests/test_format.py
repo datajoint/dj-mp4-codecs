@@ -366,6 +366,7 @@ def test_refuses_a_video_changed_after_it_was_made() -> None:
         (Decimal(30), Fraction(30)),
         (Decimal("0.5"), Fraction(1, 2)),
         (Decimal("29.97002997002997"), Fraction(30000, 1001)),
+        (1 / 1001, Fraction(1, 1001)),  # the lowest rate, as a float
     ],
 )
 def test_decimal_fps_is_exact(fps: Decimal, rate: Fraction) -> None:

@@ -7,6 +7,7 @@ The full decode is PyAV's own, frame after frame from the start of the file
 
 from __future__ import annotations
 
+import functools
 import io
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any
@@ -15,7 +16,7 @@ import av
 import numpy as np
 import pytest
 
-from dj_mp4_codecs import Mp4Ref, Video, VideoFile, _read, encode_mp4
+from dj_mp4_codecs import Mp4Ref, Video, VideoFile, _read, encode_mp4, read_frames
 
 from .media import (
     MemoryBackend,
@@ -32,9 +33,13 @@ if TYPE_CHECKING:
 COUNT = 600
 
 
+@functools.lru_cache
+def _shape(mp4: bytes) -> tuple[int, ...]:
+    return decode_all(mp4).shape
+
+
 def _ref(mp4: bytes, rate: Fraction, gray: bool = False) -> Mp4Ref:
-    full = decode_all(mp4)
-    shape = list(full.shape[:3]) if gray else list(full.shape)
+    shape = list(_shape(mp4)[:3]) if gray else list(_shape(mp4))
     meta = {"path": "m.mp4", "store": None, "dtype": "uint8", "shape": shape,
             "fps": float(rate), "rate": str(rate)}  # fmt: skip
     return Mp4Ref(meta, MemoryBackend({"m.mp4": mp4}))
@@ -243,3 +248,54 @@ def test_read_recovers_from_a_late_seek(
     if start == 10:  # 300 frames late is past a keyframe in every case
         assert len(late.seeks) > 1
     np.testing.assert_array_equal(np.stack(images), full[start:stop])
+
+
+def test_intra_refresh_reads_every_frame() -> None:
+    """Its keyframes are recovery points: the frames right after them do not decode."""
+    source = movie(120, 32, 48, gop=30, x264="intra-refresh=1")
+    mp4 = encode_mp4(VideoFile(source))
+    full = decode_all(source)
+    ref = _ref(mp4, Fraction(30))
+    for index in range(120):
+        np.testing.assert_array_equal(ref.frame(index), full[index], err_msg=str(index))
+    np.testing.assert_array_equal(ref.frames(40, 70), full[40:70])
+
+
+@pytest.mark.parametrize("bframes", [0, 3])
+@pytest.mark.parametrize("open_gop", [False, True])
+def test_a_read_decodes_at_most_a_keyframe_interval_more(
+    bframes: int, open_gop: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gop, count = 30, 120
+    source = movie(count, 16, 32, gop=gop, bframes=bframes, open_gop=open_gop)
+    mp4 = encode_mp4(VideoFile(source))
+    decoded = 0
+
+    class Packet:
+        def __init__(self, packet: Any) -> None:
+            self.packet, self.pts = packet, packet.pts
+
+        def decode(self) -> Any:
+            nonlocal decoded
+            for frame in self.packet.decode():
+                decoded += 1
+                yield frame
+
+    class Container:
+        def __init__(self, container: Any) -> None:
+            self.container, self.seek = container, container.seek
+
+        def demux(self, stream: Any) -> Any:
+            return map(Packet, self.container.demux(stream))
+
+    original = _read._decode_range
+    monkeypatch.setattr(
+        _read, "_decode_range", lambda c, *args: original(Container(c), *args)
+    )
+    extra = []
+    for length in (1, 7, gop):
+        for start in range(count - length + 1):
+            decoded = 0
+            read_frames(mp4, start, start + length, fps=30, gray=False)
+            extra.append(decoded - length)
+    assert max(extra) <= gop - 1 + bframes * open_gop
