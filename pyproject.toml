@@ -39,7 +39,9 @@ dependencies = [
 [project.optional-dependencies]
 # PyAV, with its own FFmpeg build, encodes, remuxes, and decodes videos.
 # Without it the package still imports, and stored metadata still reads.
-av = ["av>=14"]
+# PyAV 15 and 16 convert decoded frames to RGB as BT.601 whatever the video's
+# color matrix, so BT.709 videos get wrong colors: 17 is the floor.
+av = ["av>=17"]
 
 [project.urls]
 Homepage = "https://github.com/datajoint/dj-mp4-codecs"
@@ -49,7 +51,7 @@ Documentation = "https://github.com/datajoint/dj-mp4-codecs#readme"
 
 [dependency-groups]
 test = [
-  "av>=14",
+  "av>=17",
   "pytest >=9",
   "pytest-cov >=7",
   "minio>=7.2",

@@ -6,6 +6,7 @@ import importlib.metadata
 import subprocess
 import sys
 import textwrap
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -26,6 +27,9 @@ META = {
 }  # fmt: skip
 
 
+MP4 = encode_mp4(Video(pattern(4, 16, 16), fps=Fraction(30000, 1001)))
+
+
 @pytest.fixture
 def no_av(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make `import av` fail, as it does when av is not installed."""
@@ -37,7 +41,9 @@ def test_metadata_without_av() -> None:
     ref = Mp4Ref(META, MemoryBackend())
     assert ref.shape == (4, 16, 16, 3)
     assert ref.dtype == np.dtype(np.uint8)
-    assert str(ref.fps) == "30000/1001"
+    assert str(ref.fps) == str(ref.rate) == "30000/1001"
+    assert ref.metadata == META
+    assert ref.size_recorded == ("size" in META)
     assert (ref.provenance, ref.poster_path) == ("encode", "m.png")
     assert Mp4Codec().referenced_paths(META) == [("m.mp4", None), ("m.png", None)]
 
@@ -83,6 +89,20 @@ class _NoReads(MemoryBackend):
 def test_reads_without_av_download_nothing(action: Any) -> None:
     with pytest.raises(ImportError, match="dj-mp4-codecs"):
         action(Mp4Ref(META, _NoReads()))
+
+
+@pytest.mark.usefixtures("no_av")
+def test_stored_file_without_av() -> None:
+    """The stored file's size, bytes, and format check need no PyAV."""
+    data = MP4
+    backend = MemoryBackend({"m.mp4": data})
+    ref = Mp4Ref({**META, "size": len(data)}, backend)
+    assert ref.file_size == len(data)
+    assert ref.read_head(64) == data[:64]
+    with ref.open() as file:
+        assert file.read() == data
+    ref.check()
+    assert Mp4Ref(META, backend).file_size == len(data)  # from the store
 
 
 @pytest.mark.usefixtures("no_av")

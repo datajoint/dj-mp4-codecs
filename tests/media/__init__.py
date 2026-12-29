@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
+import os
 import struct
+import subprocess
+import sys
 import tempfile
 from fractions import Fraction
 from pathlib import Path
@@ -12,6 +16,7 @@ from typing import Any
 import av
 import numpy as np
 import numpy.typing as npt
+import pytest
 
 # A minimal ISO base media file (MP4) box reader
 
@@ -115,12 +120,14 @@ def movie(
     pts: list[int] | None = None,
     time_base: Fraction | None = None,
     timescale: int | None = None,
+    x264: str = "",
 ) -> bytes:
     """
     An encoded synthetic movie, as bytes.
 
     ``pts`` gives each frame's timestamp in ``time_base`` units (default: one
-    per frame at ``rate``), to make variable frame rates.
+    per frame at ``rate``), to make variable frame rates. ``x264`` adds
+    parameters for the encoder.
     """
     rate = Fraction(rate)
     frames = pattern(count, height, width)
@@ -135,19 +142,27 @@ def movie(
             streams: list[Any] = []
             for _ in range(0 if audio_only else videos):
                 stream = container.add_stream(codec, rate=rate)
-                stream.width, stream.height, stream.pix_fmt = width, height, pix_fmt
                 stream.time_base = time_base or 1 / rate
-                stream.codec_context.gop_size = gop
+                # on the codec context, not the stream: PyAV 19 deprecates that
+                context = stream.codec_context
+                context.width, context.height, context.pix_fmt = width, height, pix_fmt
+                context.gop_size = gop
                 if codec == "libx264":
-                    stream.codec_context.max_b_frames = bframes
+                    context.max_b_frames = bframes
                     params = (
                         f"scenecut=0:keyint={gop}:min-keyint={gop}:bframes={bframes}"
                     )
+                    if bframes:
+                        # x264 picks no B-frames for these smooth frames on
+                        # its own; b-adapt=0 makes it use them all
+                        params += ":b-adapt=0"
                     if open_gop:
                         params += ":open-gop=1"
-                    stream.options = {"x264-params": params}
+                    if x264:
+                        params += f":{x264}"
+                    context.options = {"x264-params": params}
                 elif codec == "libx265":
-                    stream.options = {"x265-params": "log-level=none"}
+                    context.options = {"x265-params": "log-level=none"}
                 streams.append(stream)
             sound: Any = (
                 container.add_stream("aac", rate=48000) if audio or audio_only else None
@@ -172,6 +187,38 @@ def movie(
         return path.read_bytes()
 
 
+def bt709_patch(rgb: tuple[int, int, int]) -> bytes:
+    """
+    A movie of one flat color in BT.709 limited range, tagged as such.
+
+    The samples come from the standard's equations, not from FFmpeg's scaler.
+    """
+    r, g, b = (v / 255 for v in rgb)
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    cb, cr = (b - luma) / 1.8556, (r - luma) / 1.5748
+    planes = np.zeros((48, 48), np.uint8)  # yuv420p of 32 x 48, planes stacked
+    planes[:32] = round(16 + 219 * luma)
+    planes[32:40] = round(128 + 224 * cb)
+    planes[40:] = round(128 + 224 * cr)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "patch.mp4"
+        container: Any
+        with av.open(str(path), "w", format="mp4") as container:
+            stream = container.add_stream("libx264", rate=30)
+            context = stream.codec_context
+            context.width, context.height, context.pix_fmt = 48, 32, "yuv420p"
+            context.options = {
+                "crf": "1",
+                "x264-params": "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            }
+            for i in range(3):
+                frame = av.VideoFrame.from_ndarray(planes, format="yuv420p")
+                frame.pts = i
+                container.mux(stream.encode(frame))
+            container.mux(stream.encode())
+        return path.read_bytes()
+
+
 def with_cover_art(source: bytes) -> bytes:
     """An MP4 movie with a PNG attached picture (cover art) added."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -184,8 +231,10 @@ def with_cover_art(source: bytes) -> bytes:
             stream = original.streams.video[0]
             target = container.add_stream_from_template(stream)
             picture = container.add_stream("png")
-            picture.width, picture.height, picture.pix_fmt = 16, 16, "rgb24"
-            picture.disposition = av.stream.Disposition.attached_pic
+            context = picture.codec_context
+            context.width, context.height, context.pix_fmt = 16, 16, "rgb24"
+            # an int: PyAV before 18 refuses the flag itself
+            picture.disposition = av.stream.Disposition.attached_pic.value
             for packet in original.demux(stream):
                 if packet.dts is None:
                     continue
@@ -236,6 +285,44 @@ def joined(*parts: bytes) -> bytes:
         return path.read_bytes()
 
 
+def without_late_parameter_sets(mp4: bytes, keep: int) -> bytes:
+    """``mp4`` without the parameter sets in its packets, but for packet ``keep``'s."""
+
+    def strip(data: bytes) -> bytes:
+        out, pos = b"", 0
+        while pos < len(data):
+            end = pos + 4 + int.from_bytes(data[pos : pos + 4], "big")
+            if data[pos + 4] & 0x1F not in (7, 8):
+                out += data[pos:end]
+            pos = end
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "stripped.mp4"
+        container: Any
+        with (
+            av.open(io.BytesIO(mp4), "r") as source,
+            av.open(str(path), "w", format="mp4") as container,
+        ):
+            stream = source.streams.video[0]
+            target = container.add_stream_from_template(stream)
+            index = 0
+            for original in source.demux(stream):
+                if original.dts is None:
+                    continue
+                packet: Any = original
+                if index != keep:
+                    packet = av.Packet(strip(bytes(original)))
+                    packet.pts, packet.dts = original.pts, original.dts
+                    packet.duration = original.duration
+                    packet.time_base = original.time_base
+                    packet.is_keyframe = original.is_keyframe
+                packet.stream = target
+                container.mux(packet)
+                index += 1
+        return path.read_bytes()
+
+
 def decode_all(data: bytes) -> npt.NDArray[np.uint8]:
     """Every frame of the first video stream, in display order, as RGB."""
     container: Any
@@ -254,12 +341,57 @@ def packets(data: bytes) -> list[bytes]:
         return [bytes(p) for p in container.demux(stream) if p.size]
 
 
+def unchecked(cls: type[Any], *args: Any, **fields: Any) -> Any:
+    """
+    An instance of the dataclass ``cls`` built without running its checks.
+
+    ``Video`` and ``VideoFile`` refuse bad values at construction; this makes
+    one that holds them anyway, to test that the codec's own checks refuse it.
+    """
+    value = object.__new__(cls)
+    names = [f.name for f in dataclasses.fields(cls)]
+    given = dict(zip(names, args, strict=False)) | fields
+    for f in dataclasses.fields(cls):
+        if f.name in given:
+            item = given[f.name]
+        elif f.default is not dataclasses.MISSING:
+            item = f.default
+        else:
+            continue
+        object.__setattr__(value, f.name, item)
+    return value
+
+
+def frame_types(data: bytes) -> list[str]:
+    """The picture type of each decoded frame, in display order: I, P, or B."""
+    container: Any
+    with av.open(io.BytesIO(data)) as container:
+        kinds = av.video.frame.PictureType
+        return [kinds(int(f.pict_type)).name for f in container.decode(video=0)]
+
+
+def b_frames(data: bytes) -> int:
+    """The number of B-frames in the first video stream."""
+    return frame_types(data).count("B")
+
+
+def decode_gray(data: bytes) -> npt.NDArray[np.uint8]:
+    """Every frame of the first video stream, in display order, as luma."""
+    container: Any
+    with av.open(io.BytesIO(data)) as container:
+        frames: npt.NDArray[np.uint8] = np.stack(
+            [f.to_ndarray(format="gray") for f in container.decode(video=0)]
+        )
+    return frames
+
+
 class MemoryBackend:
     """A storage backend holding files in memory."""
 
     def __init__(self, files: dict[str, bytes] | None = None) -> None:
         self.files = dict(files or {})
         self.reads = 0
+        self.sizes = 0
 
     def get_buffer(self, path: str) -> bytes:
         self.reads += 1
@@ -270,8 +402,48 @@ class MemoryBackend:
         self.reads += 1
         return io.BytesIO(self.files[path])
 
+    def size(self, path: str) -> int:
+        self.sizes += 1
+        return len(self.files[path])
+
     def put_buffer(self, data: bytes, path: str) -> None:
         self.files[path] = bytes(data)
 
     def put_file(self, local: str | Path, path: str) -> None:
         self.files[path] = Path(local).read_bytes()
+
+
+def _hevc_in_subprocess() -> bytes:
+    """The HEVC test movie, made in a subprocess. PyAV's bundled libx265 aborts
+    the interpreter on some platforms (seen on CI runners), which no
+    try/except can catch; there this returns empty bytes and the HEVC cases
+    skip."""
+    root = str(Path(__file__).resolve().parents[2])
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from tests.media import movie; "
+        "sys.stdout.buffer.write(movie(codec='libx265'))"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code, root],
+            capture_output=True,
+            timeout=300,
+            check=False,
+            env={**os.environ, "DJ_MP4_TESTS_NO_HEVC": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return b""
+    return result.stdout if result.returncode == 0 else b""
+
+
+_HEVC = b"" if os.environ.get("DJ_MP4_TESTS_NO_HEVC") else _hevc_in_subprocess()
+X265 = bool(_HEVC)
+needs_x265 = pytest.mark.skipif(
+    not X265, reason="PyAV's libx265 does not run on this platform"
+)
+
+
+def hevc_movie() -> bytes:
+    """An HEVC movie, or empty bytes where libx265 does not run (its tests skip)."""
+    return _HEVC

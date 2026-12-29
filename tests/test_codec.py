@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import struct
 from fractions import Fraction
 
 import datajoint as dj
 import numpy as np
 import pytest
+from datajoint.errors import MissingExternalFile
 
-from dj_mp4_codecs import Mp4Ref, Video, VideoFile, check_mp4
+from dj_mp4_codecs import Mp4IncompleteError, Mp4Ref, Video, VideoFile, check_mp4
 
-from .media import decode_all, movie, packets
+from .media import b_frames, decode_all, movie, packets, unchecked
 
 FRAMES, HEIGHT, WIDTH = 24, 32, 48
 # each frame a flat gray level that identifies it
@@ -64,7 +66,8 @@ def test_rgb_roundtrip(schema: dj.Schema) -> None:
     assert frame.shape == (HEIGHT, WIDTH, 3)
     assert np.abs(frame.astype(int) - rgb[5]).max() <= 3
     loaded = ref.load()
-    assert np.abs(loaded.astype(int) - rgb).mean() < 1.5
+    # exactly 1.5 with the FFmpeg builds of PyAV 15 to 17
+    assert np.abs(loaded.astype(int) - rgb).mean() <= 1.5
 
 
 def test_stored_metadata(schema: dj.Schema) -> None:
@@ -85,7 +88,11 @@ def test_stored_metadata(schema: dj.Schema) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [NUMBERED, Video(NUMBERED[:, :31], fps=30), Video(NUMBERED, fps=0)],
+    [
+        NUMBERED,
+        unchecked(Video, NUMBERED[:, :31], fps=30),
+        unchecked(Video, NUMBERED, fps=0),
+    ],
     ids=["bare array", "odd height", "fps 0"],
 )
 def test_insert_refuses(schema: dj.Schema, value: object) -> None:
@@ -98,6 +105,7 @@ def test_insert_refuses(schema: dj.Schema, value: object) -> None:
 def test_remux_roundtrip(schema: dj.Schema) -> None:
     recording = _table(schema)
     source = movie(60, gop=25, bframes=3, rate=Fraction(30000, 1001))
+    assert b_frames(source) > 0
     recording.insert1({"id": 1, "movie": VideoFile(source)})
     ref = (recording & {"id": 1}).fetch1("movie")
     assert ref.provenance == "remux"
@@ -109,6 +117,55 @@ def test_remux_roundtrip(schema: dj.Schema) -> None:
     stored = ref._backend.get_buffer(ref.path)
     check_mp4(stored)
     assert packets(stored) == packets(source)
+
+
+def test_stored_file(schema: dj.Schema) -> None:
+    """The stored file through the store's own backend: a local folder or S3."""
+    recording = _table(schema)
+    recording.insert1({"id": 1, "movie": Video(NUMBERED, fps=30, gop=6)})
+    ref = (recording & {"id": 1}).fetch1("movie")
+    data = ref._backend.get_buffer(ref.path)
+    assert ref.file_size == len(data) == ref._backend.size(ref.path)
+    assert ref.read_head(1000) == data[:1000]
+    assert ref.read_head(len(data) + 10) == data
+    with ref.open() as file:
+        file.seek(len(data) - 16)
+        assert file.read() == data[-16:]
+    ref.check()
+    # metadata written before size was recorded
+    old = dict(ref._meta)
+    del old["size"]
+    assert Mp4Ref(old, ref._backend).file_size == len(data)
+    np.testing.assert_array_equal(ref.compare(NUMBERED).peak <= 3, True)
+
+
+def test_broken_and_missing_stored_files(schema: dj.Schema) -> None:
+    """Through the store's own backend: a local folder or S3."""
+    recording = _table(schema)
+    recording.insert1({"id": 1, "movie": Video(NUMBERED, fps=30)})
+    ref = (recording & {"id": 1}).fetch1("movie")
+    backend = ref._backend
+    old = dict(ref._meta)
+    del old["size"]  # as earlier versions wrote it; the store gives the size
+    # a moov box that claims 2**62 bytes: refused without reading for them
+    ftyp = struct.pack(">I4s4sI4s", 20, b"ftyp", b"isom", 0, b"avc1")
+    broken = ref.path.removesuffix(".mp4") + "_broken.mp4"
+    moov = struct.pack(">I4sQ", 1, b"moov", 1 << 62) + bytes(100_000)
+    backend.put_buffer(ftyp + moov, broken)
+    with pytest.raises(Mp4IncompleteError, match="ends at 100036 bytes"):
+        Mp4Ref(old | {"path": broken}, backend).check()
+    backend.remove(broken)
+    backend.remove(ref.path)
+    gone = Mp4Ref(old, backend)
+    for read in (
+        lambda: gone.file_size,
+        gone.open,
+        gone.read_head,
+        gone.check,
+        lambda: gone[0],
+    ):
+        with pytest.raises(MissingExternalFile):
+            read()
 
 
 def test_poster_is_collected_with_the_movie(schema: dj.Schema) -> None:

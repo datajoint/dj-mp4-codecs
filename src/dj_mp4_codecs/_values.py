@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import KW_ONLY, dataclass, field
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,8 +43,12 @@ _REMUX_PIX_FMTS = frozenset({"yuv420p", "yuvj420p"})
 # decode order is its display order and a read never starts more than `gop - 1`
 # frames before the frame asked for. The color tags say what the conversion from
 # RGB used (BT.601, limited range), so players convert back the same way.
+# ipratio=1 gives keyframes the quantizer of the frames between them, instead of
+# x264's default of a finer one (1.4), which removes the keyframes' quantizer
+# bonus. Frame quality still varies with content, and at a given crf files are
+# slightly smaller and slightly lower in mean PSNR: see "Quality" in the README.
 _X264_PARAMS = (
-    "scenecut=0:bframes=0:colorprim=smpte170m:transfer=smpte170m:"
+    "scenecut=0:bframes=0:ipratio=1.0:colorprim=smpte170m:transfer=smpte170m:"
     "colormatrix=smpte170m:range=tv"
 )
 _INSTALL = "pip install 'dj-mp4-codecs[av]'"
@@ -79,11 +84,17 @@ class Video:
         ``uint8`` array of shape (frames, height, width) for grayscale video, or
         (frames, height, width, 3) for RGB. Height and width must be even. With
         ``frame_axis=-1``, (height, width, frames) or (height, width, 3, frames).
-    fps : int, float, or fractions.Fraction
+        A channel axis of length 1, as in (frames, height, width, 1) or
+        (height, width, 1, frames), is grayscale: it is dropped, and the video
+        is stored and fetched as (frames, height, width).
+    fps : int, float, decimal.Decimal, or fractions.Fraction
         Frames per second, from 1/1001 to 1000. Any rate in that range is
         accepted, however slow; check the units if it is below 1. Use
-        ``Fraction(30000, 1001)`` for NTSC rates; a float is read as the nearest fraction with a
-        denominator of at most 1001.
+        ``Fraction(30000, 1001)`` for NTSC rates. A ``Decimal`` is read
+        exactly, like a ``Fraction``: ``Decimal("29.97")`` is 2997/100. Any
+        rate, and a float, is then taken as the nearest fraction with a
+        denominator of at most 1001, which must match it to within one part in
+        a million.
     crf : int
         x264 constant rate factor, 1 to 51; lower is better quality and larger files.
     gop : int
@@ -94,14 +105,23 @@ class Video:
         first frame, or the index of the frame (negative counts from the end).
     frame_axis : int
         The axis of ``frames`` that counts frames: ``0`` (the default) or ``-1``.
+
+    Raises
+    ------
+    DataJointError
+        At construction, for any value the codec refuses: the same checks, and
+        messages, as :meth:`Mp4Codec.validate`, which runs them again on insert.
     """
 
     frames: npt.NDArray[np.uint8]
-    fps: float | Fraction
+    fps: float | Fraction | Decimal
     crf: int = DEFAULT_CRF
     gop: int = DEFAULT_GOP
     poster: bool | int | None = field(default=None, kw_only=True)
     frame_axis: int = field(default=0, kw_only=True)
+
+    def __post_init__(self) -> None:
+        _check_video(self)
 
 
 @dataclass(frozen=True)
@@ -121,8 +141,8 @@ class VideoFile:
     ----------
     source : str, os.PathLike, or bytes
         The path of the file, or its contents.
-    fps : int, float, or fractions.Fraction, optional
-        The frame rate. By default it is read exactly from the source's
+    fps : int, float, decimal.Decimal, or fractions.Fraction, optional
+        The frame rate, read as for :class:`Video`. By default it is read exactly from the source's
         timestamps, which must then be evenly spaced, or rounded to the
         container's time base from an integer or NTSC rate (such as 30000/1001
         in milliseconds), each less than one tick from its place. When given,
@@ -144,33 +164,53 @@ class VideoFile:
     poster : bool or int, optional
         As for :class:`Video`. An index out of range is refused once the
         source's frames are counted, before it is remuxed or transcoded.
+
+    Raises
+    ------
+    DataJointError
+        At construction, for arguments of the wrong type or out of range, or a
+        path that is not a file: the checks :meth:`Mp4Codec.validate` runs
+        again on insert. The file's contents are read only on insert, which
+        needs PyAV; that is when a source that cannot be stored is refused.
     """
 
     source: str | os.PathLike[str] | bytes
     _: KW_ONLY
-    fps: float | Fraction | None = None
+    fps: float | Fraction | Decimal | None = None
     transcode: bool = False
     drop_streams: bool = False
     crf: int | None = None
     gop: int | None = None
     poster: bool | int | None = None
 
+    def __post_init__(self) -> None:
+        _check_file(self)
+
 
 def _frame_rate(fps: Any) -> Fraction:
     """``fps`` as an exact fraction, or raise."""
+    given = fps  # named in the messages as passed
+    out_of_range = f"<mp4> needs fps from {MIN_FPS} to {MAX_FPS}, got {given!r}"
     if isinstance(fps, (np.integer, np.floating)):
         fps = fps.item()
+    if isinstance(fps, Decimal):
+        # The range is 1/1001 to 1000, so its exponent is -4 to 3; check that
+        # first, as converting a huge exponent to a Fraction fails or hangs.
+        if not fps.is_finite() or not -4 <= fps.adjusted() <= 3:
+            raise DataJointError(out_of_range)
+        fps = Fraction(fps)  # exact: Decimal("29.97") is 2997/100
     if isinstance(fps, bool) or not isinstance(fps, (int, float, Fraction)):
-        msg = f"<mp4> needs fps as a number of frames per second, got {fps!r}"
+        msg = f"<mp4> needs fps as a number of frames per second, got {given!r}"
         raise DataJointError(msg)
-    if not math.isfinite(fps) or not MIN_FPS <= fps <= MAX_FPS:
-        msg = f"<mp4> needs fps from {MIN_FPS} to {MAX_FPS}, got {fps!r}"
-        raise DataJointError(msg)
+    # the float nearest 1/1001 is a little less than 1/1001
+    slowest = float(MIN_FPS) if isinstance(fps, float) else MIN_FPS
+    if not math.isfinite(fps) or not slowest <= fps <= MAX_FPS:
+        raise DataJointError(out_of_range)
     exact = Fraction(fps)
     rate = exact.limit_denominator(1001)
     if rate == 0 or abs(rate - exact) > exact / 10**6:
         msg = (
-            f"<mp4> cannot write fps {fps!r} as a frame rate; give it as a "
+            f"<mp4> cannot write fps {given!r} as a frame rate; give it as a "
             "fractions.Fraction with a denominator of at most 1001"
         )
         raise DataJointError(msg)
@@ -211,7 +251,7 @@ def _poster_index(poster: Any, count: int) -> int | None:
 def _shape_ok_frames_last(frames: npt.NDArray[Any]) -> bool:
     """Whether ``frames`` would be a valid video read with ``frame_axis=-1``."""
     shape = frames.shape
-    if frames.ndim == 4 and shape[2] != 3:
+    if frames.ndim == 4 and shape[2] not in (1, 3):
         return False
     return (
         frames.ndim in (3, 4)
@@ -226,7 +266,8 @@ def _shape_ok_frames_last(frames: npt.NDArray[Any]) -> bool:
 def _check_video(value: Video) -> tuple[Fraction, npt.NDArray[np.uint8]]:
     """Raise unless ``value`` is a :class:`Video` the codec writes faithfully.
 
-    Returns the frame rate and the frames, frames first.
+    Returns the frame rate and the frames, frames first, without a channel axis
+    of length 1.
     """
     frames: Any = value.frames  # a dataclass field, not checked at runtime
     if not isinstance(frames, np.ndarray):
@@ -241,8 +282,9 @@ def _check_video(value: Video) -> tuple[Fraction, npt.NDArray[np.uint8]]:
     hint = ""
     if axis == 0 and _shape_ok_frames_last(frames):
         hint = (
-            "; if the frames are on the last axis, as in (height, width, frames) "
-            "or (height, width, 3, frames), pass Video(..., frame_axis=-1)"
+            "; if the frames are on the last axis, as in (height, width, frames), "
+            "(height, width, 1, frames), or (height, width, 3, frames), pass "
+            "Video(..., frame_axis=-1)"
         )
     if frames.dtype != np.uint8:
         msg = (
@@ -251,11 +293,13 @@ def _check_video(value: Video) -> tuple[Fraction, npt.NDArray[np.uint8]]:
         )
         raise DataJointError(msg)
     color = 3 if axis == 0 else 2
-    if not (frames.ndim == 3 or (frames.ndim == 4 and frames.shape[color] == 3)):
+    if not (frames.ndim == 3 or (frames.ndim == 4 and frames.shape[color] in (1, 3))):
         layouts = (
-            "(frames, height, width) or (frames, height, width, 3)"
+            "(frames, height, width), (frames, height, width, 1), or "
+            "(frames, height, width, 3)"
             if axis == 0
-            else "(height, width, frames) or (height, width, 3, frames) with frame_axis=-1"
+            else "(height, width, frames), (height, width, 1, frames), or "
+            "(height, width, 3, frames) with frame_axis=-1"
         )
         msg = (
             f"<mp4> requires frames of shape {layouts}, got shape {frames.shape}{hint}"
@@ -263,6 +307,8 @@ def _check_video(value: Video) -> tuple[Fraction, npt.NDArray[np.uint8]]:
         raise DataJointError(msg)
     if axis == -1:
         frames = np.moveaxis(frames, -1, 0)
+    if frames.ndim == 4 and frames.shape[3] == 1:
+        frames = frames[..., 0]  # one channel: grayscale
     count, height, width = frames.shape[:3]
     if count == 0 or height == 0 or width == 0:
         msg = f"<mp4> cannot store an empty video, got shape {frames.shape}"

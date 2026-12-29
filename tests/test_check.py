@@ -20,7 +20,7 @@ from dj_mp4_codecs import (
     encode_mp4,
 )
 
-from .media import moov_end, movie, pattern
+from .media import hevc_movie, moov_end, movie, needs_x265, pattern
 
 GOOD = encode_mp4(Video(pattern(12, 32, 48), fps=30))
 
@@ -125,9 +125,10 @@ def _broken() -> list[Any]:
             id="two video tracks",
         ),
         pytest.param(
-            movie(codec="libx265"),
+            hevc_movie(),
             r"H\.264: the sample entry is 'hev1': HEVC",
             id="hevc",
+            marks=needs_x265,
         ),
         pytest.param(
             _patch(GOOD, b"avc1\x00", b"hvc1\x00"),
